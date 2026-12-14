@@ -11,8 +11,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::types::{
     CountData, DetailsData, GraphQlResponse, OrgTeamsData, PrStateData, RawPr, RawPrDetail,
-    SearchData, ViewerOrgsData,
+    RelatedData, SearchData, ViewerOrgsData,
 };
+use crate::model::{Lookup, Related};
 
 const GITHUB_GRAPHQL: &str = "https://api.github.com/graphql";
 const PAGE_SIZE: u32 = 100;
@@ -25,6 +26,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DETAIL_BATCH: usize = 10;
 /// Detail requests in flight at once. GitHub discourages heavy concurrency.
 const DETAIL_CONCURRENCY: usize = 4;
+/// Lookups of PRs that others depend on, per request.
+const RELATED_BATCH: usize = 30;
 
 pub struct Client {
     http: reqwest::Client,
@@ -149,6 +152,42 @@ impl Client {
             .graphql(&queries::pr_details(requested), variables, reporter)
             .await?;
         Ok((requested, data.into_values().flatten().collect()))
+    }
+
+    /// The PRs dependencies point at. A PR or repo that doesn't exist (or
+    /// can't be seen) is left out rather than failing the rest.
+    pub async fn related(&self, lookups: &[Lookup], reporter: &Reporter) -> Result<Vec<Related>> {
+        let mut out = Vec::new();
+        for batch in lookups.chunks(RELATED_BATCH) {
+            let mut variables = json!({});
+            let mut by_number = Vec::new();
+            for (i, lookup) in batch.iter().enumerate() {
+                let (repo, by) = match lookup {
+                    Lookup::Pr(r) => {
+                        variables[format!("p{i}")] = r.number.into();
+                        (&r.repo, true)
+                    }
+                    Lookup::Head { repo, branch } => {
+                        variables[format!("h{i}")] = branch.as_str().into();
+                        (repo, false)
+                    }
+                };
+                variables[format!("o{i}")] = repo.owner.as_str().into();
+                variables[format!("n{i}")] = repo.name.as_str().into();
+                by_number.push(by);
+            }
+            let data: RelatedData = self
+                .graphql_partial(&queries::related(&by_number), variables, reporter)
+                .await?;
+            for repo in data.into_values().flatten() {
+                let found = repo
+                    .pull_request
+                    .into_iter()
+                    .chain(repo.pull_requests.into_iter().flat_map(|n| n.nodes));
+                out.extend(found.filter_map(Related::from_raw));
+            }
+        }
+        Ok(out)
     }
 
     /// The viewer's login and the organizations they belong to.
@@ -299,6 +338,27 @@ impl Client {
         variables: serde_json::Value,
         reporter: &Reporter,
     ) -> Result<T> {
+        self.request(query, variables, reporter, false).await
+    }
+
+    /// Like [`Client::graphql`], but errors that come with data (a PR that
+    /// doesn't exist, say, which leaves its field `null`) are only logged.
+    async fn graphql_partial<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+        reporter: &Reporter,
+    ) -> Result<T> {
+        self.request(query, variables, reporter, true).await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+        reporter: &Reporter,
+        partial: bool,
+    ) -> Result<T> {
         let body = json!({ "query": query, "variables": variables });
         let (status, text) = self.send(&body, reporter).await?;
 
@@ -314,7 +374,10 @@ impl Client {
         let body: GraphQlResponse<T> =
             serde_json::from_str(&text).wrap_err("could not parse GitHub response")?;
 
-        if !body.errors.is_empty() {
+        if partial && body.data.is_some() && !body.errors.is_empty() {
+            let messages: Vec<_> = body.errors.iter().map(|e| e.message.as_str()).collect();
+            tracing::debug!(errors = %messages.join("; "), "GraphQL errors alongside data");
+        } else if !body.errors.is_empty() {
             let messages: Vec<_> = body.errors.iter().map(|e| e.message.as_str()).collect();
             tracing::error!(errors = %messages.join("; "), "GraphQL errors");
             bail!("GitHub error: {}", messages.join("; "));
@@ -409,6 +472,61 @@ mod tests {
             client.org_teams("gone", "me").await.unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn looks_up_related_prs_and_skips_missing_ones() {
+        let server = MockServer::start().await;
+        let related = |number: u64, state: &str| {
+            json!({
+                "number": number, "title": format!("PR {number}"),
+                "url": format!("https://github.com/acme/api/pull/{number}"),
+                "state": state, "headRefName": format!("b{number}"), "baseRefName": "main",
+                "isCrossRepository": false, "repository": { "nameWithOwner": "acme/api" }
+            })
+        };
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "variables": {
+                "o0": "acme", "n0": "api", "p0": 7,
+                "o1": "acme", "n1": "api", "p1": 999,
+                "o2": "acme", "n2": "api", "h2": "feature"
+            } })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "r0": { "pullRequest": related(7, "MERGED") },
+                    "r1": { "pullRequest": null },
+                    "r2": { "pullRequests": { "nodes": [related(3, "OPEN")] } }
+                },
+                "errors": [{ "message": "Could not resolve to a PullRequest with the number of 999." }]
+            })))
+            .mount(&server)
+            .await;
+        let lookups = [
+            Lookup::Pr("acme/api#7".parse().unwrap()),
+            Lookup::Pr("acme/api#999".parse().unwrap()),
+            Lookup::Head {
+                repo: "acme/api".parse().unwrap(),
+                branch: "feature".into(),
+            },
+        ];
+        let found = client(&server)
+            .await
+            .related(&lookups, &Reporter::none())
+            .await
+            .unwrap();
+        let found: Vec<(String, crate::model::DepState)> =
+            found.iter().map(|r| (r.pr.to_string(), r.state)).collect();
+        assert_eq!(
+            found,
+            [
+                ("acme/api#7".to_owned(), crate::model::DepState::Merged),
+                ("acme/api#3".to_owned(), crate::model::DepState::Open)
+            ]
+        );
+        let query = queries::related(&[true, false]);
+        assert!(query.starts_with(
+            "query Related($o0: String!, $n0: String!, $p0: Int!, $o1: String!, $n1: String!, $h1: String!)"
+        ), "{query}");
     }
 
     #[test]

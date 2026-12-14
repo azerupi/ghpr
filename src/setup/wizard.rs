@@ -1070,6 +1070,7 @@ pub(super) mod tests {
     pub fn sample(view: View, prs: Vec<crate::model::Pr>) -> Box<Sample> {
         let fetched = Fetched {
             prs,
+            related: Vec::new(),
             viewer: "me".into(),
             truncated: Vec::new(),
             stale_since: None,

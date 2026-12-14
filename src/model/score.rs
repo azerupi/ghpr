@@ -23,6 +23,10 @@ pub struct ScoreWeights {
     pub ci_failing: i32,
     pub draft: i32,
     pub conflict: i32,
+    /// For waiting on another PR that's still open.
+    pub depends: i32,
+    /// For each open PR waiting on this one.
+    pub blocks: i32,
     /// Per label name (case-insensitive).
     pub label: BTreeMap<String, i32>,
     /// Per `owner/repo`.
@@ -43,6 +47,8 @@ impl Default for ScoreWeights {
             ci_failing: -40,
             draft: -80,
             conflict: -30,
+            depends: -20,
+            blocks: 15,
             label: BTreeMap::new(),
             repo: BTreeMap::new(),
         }
@@ -102,6 +108,23 @@ pub fn breakdown(pr: &Pr, weights: &ScoreWeights, now: Timestamp) -> Vec<(String
     }
     if pr.mergeable == Mergeable::Conflicting {
         add("conflicts".into(), weights.conflict);
+    }
+    let waiting_on: Vec<String> = pr
+        .depends_on
+        .iter()
+        .filter(|d| d.state.waiting())
+        .map(|d| d.pr.short(&pr.repo))
+        .collect();
+    if !waiting_on.is_empty() {
+        add(
+            format!("waits on {}", waiting_on.join(", ")),
+            weights.depends,
+        );
+    }
+    if !pr.blocks.is_empty() {
+        let n = pr.blocks.len();
+        let s = if n == 1 { "" } else { "s" };
+        add(format!("blocks {n} PR{s}"), n as i32 * weights.blocks);
     }
     for label in &pr.labels {
         if let Some((name, points)) = weights
@@ -186,6 +209,31 @@ mod tests {
         let parts = breakdown(&p, &ScoreWeights::default(), now());
         assert!(parts.contains(&("snoozed".into(), -140)), "{parts:?}");
         assert_eq!(score(&p, &ScoreWeights::default(), now()), 15, "only small");
+    }
+
+    #[test]
+    fn waiting_on_a_pr_costs_and_blocking_others_counts() {
+        use crate::model::{Dep, DepSource, DepState};
+        let mut p = pr(1);
+        p.additions = 500;
+        p.turn = Turn::Reviewers;
+        p.depends_on = vec![Dep {
+            pr: "acme/web#7".parse().unwrap(),
+            source: DepSource::Manual,
+            state: DepState::Open,
+            title: None,
+        }];
+        p.blocks = vec!["acme/api#2".parse().unwrap(), "acme/api#3".parse().unwrap()];
+        let parts = breakdown(&p, &ScoreWeights::default(), now());
+        assert_eq!(
+            parts,
+            [
+                ("blocks 2 PRs".into(), 30),
+                ("waits on acme/web#7".into(), -20)
+            ]
+        );
+        p.depends_on[0].state = DepState::Merged;
+        assert_eq!(score(&p, &ScoreWeights::default(), now()), 30);
     }
 
     #[test]

@@ -106,6 +106,42 @@ impl Completion {
     }
 }
 
+/// Suggest PRs for the whole of `text`: `(reference, title)` pairs whose
+/// reference starts with it, or whose title contains it.
+pub fn refs(text: &str, known: &[(String, String)]) -> Option<Completion> {
+    let typed = text.trim();
+    let lower = typed.to_lowercase();
+    let mut prefixed = Vec::new();
+    let mut titled = Vec::new();
+    for (reference, title) in known {
+        let candidate = Candidate {
+            replacement: reference.clone(),
+            description: title.clone(),
+            count: None,
+            space_after: false,
+        };
+        if strip_prefix_ignore_case(reference, typed).is_some()
+            || reference
+                .split_once('#')
+                .is_some_and(|(_, n)| n.starts_with(typed.trim_start_matches('#')))
+        {
+            prefixed.push(candidate);
+        } else if !lower.is_empty() && title.to_lowercase().contains(&lower) {
+            titled.push(candidate);
+        }
+    }
+    prefixed.extend(titled);
+    prefixed.truncate(50);
+    Some(Completion {
+        start: 0,
+        end: text.chars().count(),
+        typed: typed.to_owned(),
+        is_value: !typed.is_empty(),
+        negated: false,
+        candidates: prefixed,
+    })
+}
+
 /// Complete the filter word at `cursor` (in chars). `prs` supplies values like
 /// repository names and the match counts.
 pub fn filter(

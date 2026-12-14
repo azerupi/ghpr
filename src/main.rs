@@ -163,6 +163,7 @@ async fn interactive(global: &GlobalArgs, view: Option<&str>) -> Result<()> {
     let now = jiff::Timestamp::now();
     let profile = profile_name(&setup.config).map(str::to_owned);
     let (local, state_path) = load_state(now, profile.as_deref())?;
+    let links = local.links().to_vec();
 
     // One tab per view. Views that can't be resolved here (like `repo` outside a
     // checkout) are left out; the one asked for already resolved above.
@@ -219,7 +220,9 @@ async fn interactive(global: &GlobalArgs, view: Option<&str>) -> Result<()> {
     if !global.no_cache {
         for (i, source) in tab_sources.iter().enumerate() {
             if let Some(cached) = source.cache_path.as_deref().and_then(cache::load) {
-                app = app.with_cache(i, cached.prs, cached.viewer, cached.fetched_at);
+                app = app
+                    .with_cache(i, cached.prs, cached.viewer, cached.fetched_at)
+                    .with_related(cached.related);
             }
         }
     }
@@ -239,6 +242,7 @@ async fn interactive(global: &GlobalArgs, view: Option<&str>) -> Result<()> {
         tabs: tab_sources,
         viewer: setup.viewer,
         limit: UI_LIMIT,
+        links: Mutex::new(links),
         // Next to the profile's state, so each profile notifies separately.
         notify_lock: state_path.as_ref().map(|p| p.with_file_name("notify.lock")),
         state_path,
@@ -276,8 +280,10 @@ fn notify_settings(
 
 async fn list(global: &GlobalArgs, args: ListArgs) -> Result<()> {
     let setup = setup(global, args.view.as_deref())?;
+    // Read-only here: listing doesn't mark anything as seen.
+    let (local, _) = load_state(jiff::Timestamp::now(), profile_name(&setup.config))?;
 
-    let (mut prs, viewer, truncated): (Vec<Pr>, String, _) = if global.offline {
+    let (mut prs, related, viewer, truncated): (Vec<Pr>, _, String, _) = if global.offline {
         let Some(cached) = setup.cache_path.as_deref().and_then(cache::load) else {
             bail!(
                 "no cached results for view {:?}; run without --offline first",
@@ -288,7 +294,7 @@ async fn list(global: &GlobalArgs, args: ListArgs) -> Result<()> {
             "cached {} ago",
             output::age(jiff::Timestamp::now(), cached.fetched_at)
         );
-        (cached.prs, cached.viewer, Vec::new())
+        (cached.prs, cached.related, cached.viewer, Vec::new())
     } else {
         let client = github::Client::new(auth::token(setup.config.profile.as_ref())?)?;
         let previous = cache::fallback(setup.cache_path.as_deref(), jiff::Timestamp::now());
@@ -297,6 +303,7 @@ async fn list(global: &GlobalArgs, args: ListArgs) -> Result<()> {
             &setup.view,
             setup.viewer,
             previous.as_ref(),
+            local.links(),
             args.limit,
         )
         .await?;
@@ -306,16 +313,26 @@ async fn list(global: &GlobalArgs, args: ListArgs) -> Result<()> {
                 output::age(jiff::Timestamp::now(), at)
             );
         } else if let Some(path) = &setup.cache_path
-            && let Err(e) = cache::save(path, &fetched.prs, &fetched.viewer, jiff::Timestamp::now())
+            && let Err(e) = cache::save(
+                path,
+                &fetched.prs,
+                &fetched.related,
+                &fetched.viewer,
+                jiff::Timestamp::now(),
+            )
         {
             eprintln!("warning: could not save cache: {e:#}");
         }
-        (fetched.prs, fetched.viewer, fetched.truncated)
+        (
+            fetched.prs,
+            fetched.related,
+            fetched.viewer,
+            fetched.truncated,
+        )
     };
 
     let now = jiff::Timestamp::now();
-    // Read-only here: listing doesn't mark anything as seen.
-    let (local, _) = load_state(now, profile_name(&setup.config))?;
+    link_deps(&mut prs, &related, &local, &viewer);
     let ctx = filter::Context {
         viewer: &viewer,
         now,
@@ -349,6 +366,13 @@ async fn list(global: &GlobalArgs, args: ListArgs) -> Result<()> {
     Ok(())
 }
 
+/// Work out which PRs wait on which, from the view, what was looked up, and
+/// the links added by hand.
+fn link_deps(prs: &mut [Pr], related: &[model::Related], local: &state::LocalState, viewer: &str) {
+    let graph = model::Graph::new(prs.iter(), related, local.links());
+    model::apply_deps(prs, &graph, viewer);
+}
+
 /// Fetch a view, showing progress on stderr when it's a terminal (and nothing
 /// when output goes to a script).
 async fn fetch_with_progress(
@@ -356,10 +380,20 @@ async fn fetch_with_progress(
     view: &View,
     viewer: Viewer,
     previous: Option<&cache::Cached>,
+    links: &[model::Link],
     limit: u32,
 ) -> Result<fetch::Fetched> {
     if !std::io::stderr().is_terminal() {
-        return fetch::fetch(client, view, viewer, previous, limit, &Reporter::none()).await;
+        return fetch::fetch(
+            client,
+            view,
+            viewer,
+            previous,
+            links,
+            limit,
+            &Reporter::none(),
+        )
+        .await;
     }
 
     // The latest step and when it happened; redrawn on every step and every
@@ -390,7 +424,7 @@ async fn fetch_with_progress(
         })
     };
 
-    let fetching = fetch::fetch(client, view, viewer, previous, limit, &reporter);
+    let fetching = fetch::fetch(client, view, viewer, previous, links, limit, &reporter);
     tokio::pin!(fetching);
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
     let result = loop {
@@ -406,6 +440,7 @@ async fn fetch_with_progress(
 async fn count(global: &GlobalArgs, args: CountArgs) -> Result<()> {
     let setup = setup(global, args.view.as_deref())?;
     let now = jiff::Timestamp::now();
+    let (local, _) = load_state(now, profile_name(&setup.config))?;
 
     // Status bars run this often; don't hit GitHub while the cache is fresh.
     let cached = setup
@@ -416,8 +451,8 @@ async fn count(global: &GlobalArgs, args: CountArgs) -> Result<()> {
     let fresh = cached
         .as_ref()
         .is_some_and(|c| now.duration_since(c.fetched_at) < setup.config.refresh_interval);
-    let (prs, viewer) = match cached {
-        Some(c) if fresh || global.offline => (c.prs, c.viewer),
+    let (mut prs, related, viewer) = match cached {
+        Some(c) if fresh || global.offline => (c.prs, c.related, c.viewer),
         _ if global.offline => {
             bail!(
                 "no cached results for view {:?}; run without --offline first",
@@ -432,19 +467,20 @@ async fn count(global: &GlobalArgs, args: CountArgs) -> Result<()> {
                 &setup.view,
                 setup.viewer,
                 previous.as_ref(),
+                local.links(),
                 UI_LIMIT,
             )
             .await?;
             if let Some(path) = &setup.cache_path
                 && fetched.stale_since.is_none()
             {
-                let _ = cache::save(path, &fetched.prs, &fetched.viewer, now);
+                let _ = cache::save(path, &fetched.prs, &fetched.related, &fetched.viewer, now);
             }
-            (fetched.prs, fetched.viewer)
+            (fetched.prs, fetched.related, fetched.viewer)
         }
     };
 
-    let (local, _) = load_state(now, profile_name(&setup.config))?;
+    link_deps(&mut prs, &related, &local, &viewer);
     let ctx = filter::Context {
         viewer: &viewer,
         now,

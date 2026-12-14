@@ -114,6 +114,7 @@ fn spawn(
                         &view,
                         viewer,
                         None,
+                        &[],
                         SAMPLE_LIMIT,
                         &Reporter::none(),
                     )

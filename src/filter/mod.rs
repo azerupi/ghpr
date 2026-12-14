@@ -9,7 +9,10 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::glob::Glob;
-use crate::model::{CiState, Pr, ReviewDecision, ReviewState, Reviewer, Role, Turn};
+use crate::model::{
+    CiState, DepSource, DepState, Pr, PrRef, RepoName, ReviewDecision, ReviewState, Reviewer, Role,
+    Turn,
+};
 use crate::state::{Flags, LocalState, SnoozeMode};
 
 #[derive(Debug, Clone, Default)]
@@ -47,6 +50,8 @@ enum Pred {
     Size(Vec<Cmp<u32>>),
     Files(Vec<Cmp<u32>>),
     Threads(Vec<Cmp<u32>>),
+    Deps(Vec<DepCond>),
+    Blocks(Vec<BlocksCond>),
     Draft,
     Conflict,
     Bot,
@@ -81,6 +86,42 @@ enum MineState {
     Approved,
     Changes,
     Commented,
+}
+
+/// A `deps:` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DepCond {
+    Open,
+    Closed,
+    Merged,
+    Stack,
+    Manual,
+    /// Nothing open or closed in the way.
+    None,
+    Ref(RefPat),
+}
+
+/// A `blocks:` value: how many open PRs wait on it, or which.
+#[derive(Debug, Clone)]
+enum BlocksCond {
+    Count(Cmp<u32>),
+    Ref(RefPat),
+}
+
+/// `#123` (in the PR's own repo) or `owner/repo#123`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefPat {
+    repo: Option<RepoName>,
+    number: u64,
+}
+
+impl RefPat {
+    fn matches(&self, r: &PrRef, own: &RepoName) -> bool {
+        r.same(&PrRef {
+            repo: self.repo.clone().unwrap_or_else(|| own.clone()),
+            number: self.number,
+        })
+    }
 }
 
 /// A `merge:` value: in the merge queue, or a merge state outside it.
@@ -268,6 +309,22 @@ impl Pred {
             Pred::Size(cmps) => cmps.iter().any(|c| c.matches(pr.additions + pr.deletions)),
             Pred::Files(cmps) => cmps.iter().any(|c| c.matches(pr.changed_files)),
             Pred::Threads(cmps) => cmps.iter().any(|c| c.matches(pr.unresolved_threads)),
+            Pred::Deps(conds) => conds.iter().any(|cond| {
+                let any = |p: &dyn Fn(&crate::model::Dep) -> bool| pr.depends_on.iter().any(p);
+                match cond {
+                    DepCond::Open => any(&|d| d.state.waiting()),
+                    DepCond::Closed => any(&|d| d.state == DepState::Closed),
+                    DepCond::Merged => any(&|d| d.state == DepState::Merged),
+                    DepCond::Stack => any(&|d| d.source == DepSource::Stack),
+                    DepCond::Manual => any(&|d| d.source == DepSource::Manual),
+                    DepCond::None => !any(&|d| d.state != DepState::Merged),
+                    DepCond::Ref(pat) => any(&|d| pat.matches(&d.pr, &pr.repo)),
+                }
+            }),
+            Pred::Blocks(conds) => conds.iter().any(|cond| match cond {
+                BlocksCond::Count(cmp) => cmp.matches(pr.blocks.len() as u32),
+                BlocksCond::Ref(pat) => pr.blocks.iter().any(|b| pat.matches(b, &pr.repo)),
+            }),
             Pred::Draft => pr.is_draft,
             Pred::Conflict => pr.mergeable == crate::model::Mergeable::Conflicting,
             Pred::Bot => pr.author_is_bot,
@@ -760,5 +817,57 @@ mod tests {
             toggle_term("repo:a/b  -draft turn:me", "-draft"),
             "repo:a/b turn:me"
         );
+    }
+
+    #[test]
+    fn dependencies() {
+        use crate::model::Dep;
+        let dep = |r: &str, state, source| Dep {
+            pr: r.parse().unwrap(),
+            source,
+            state,
+            title: None,
+        };
+        let mut p = pr(1);
+        assert!(matches("deps:none blocks:0", &p));
+        assert!(!matches("deps:open", &p));
+        p.depends_on = vec![
+            dep("acme/api#7", DepState::Open, DepSource::Stack),
+            dep("acme/web#3", DepState::Merged, DepSource::Manual),
+        ];
+        p.blocks = vec!["acme/api#9".parse().unwrap()];
+        for yes in [
+            "deps:open",
+            "deps:merged",
+            "deps:stack,closed",
+            "deps:manual",
+            "deps:#7",
+            "deps:acme/web#3",
+            "deps:ACME/Web#3",
+            "-deps:none",
+            "-deps:closed",
+            "blocks:>0",
+            "blocks:#9",
+            "blocks:acme/api#9",
+            "status:deps",
+        ] {
+            assert!(matches(yes, &p), "{yes}");
+        }
+        for no in [
+            "deps:#3",
+            "deps:acme/web#7",
+            "blocks:#7",
+            "blocks:>1",
+            "deps:none",
+        ] {
+            assert!(!matches(no, &p), "{no}");
+        }
+        p.depends_on[0].state = DepState::Merged;
+        assert!(
+            matches("deps:none -status:deps", &p),
+            "merged ones are out of the way"
+        );
+        assert!(error("deps:soon").contains("expected open, closed, merged"));
+        assert!(error("blocks:many").contains("blocks: can't understand"));
     }
 }

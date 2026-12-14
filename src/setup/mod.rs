@@ -203,6 +203,7 @@ fn write_plan(path: &Path, plan: &Plan) -> Result<()> {
         if let Err(e) = cache::save(
             &file,
             &sample.all,
+            &[],
             &sample.viewer,
             cached_at(plan, profile, sample),
         ) {

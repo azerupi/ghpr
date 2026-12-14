@@ -85,7 +85,7 @@ mergeability. A green `✓` means that part is fine, so `✓✓✓✓` is ready 
 
 | Slot | Otherwise |
 |---|---|
-| state | `◌` draft or `wip`-style label, `⧗` in the merge queue, `⏏` leaving it |
+| state | `◌` draft or `wip`-style label, `⇡` waits on another PR (see [Dependencies](#dependencies)), `⧗` in the merge queue, `⏏` leaving it |
 | CI | `✗` a required check failed, `◷` running, yellow `✓` only optional checks failed |
 | review | `✎` changes requested, `?` needs (more) approvals |
 | merge | `≠` conflicts, `↓` behind its base, `⊘` blocked by a rule GitHub doesn't name (code owners, say) |
@@ -94,7 +94,7 @@ mergeability. A green `✓` means that part is fine, so `✓✓✓✓` is ready 
 selected PR's symbols in the same order, each with what it means (`✗ CI
 failing: lint, test   ≠ conflicts with main`), and `?` shows the legend.
 
-Filter with `status:` (`ejecting`, `queued`, `draft`, `label`, `conflicts`,
+Filter with `status:` (`ejecting`, `queued`, `draft`, `label`, `deps`, `conflicts`,
 `ci`, `changes`, `pending`, `behind`, `review`, `rules`, `approved`, `ready`,
 `optional`, `threads`); it matches any that applies. In templates, `{status}`
 gives them as words (`CI approved 2💬`).
@@ -102,6 +102,44 @@ gives them as words (`CI approved 2💬`).
 GitHub removes you from the requested reviewers once you review, so the
 `for-me` view also searches PRs you've reviewed and mentions of you, keeping
 those only when it's your turn again.
+
+## Dependencies
+
+Some PRs have to wait for others to merge first. ghpr shows that, and lets
+you say so where it can't tell.
+
+- **Stacks are found automatically:** a PR whose base branch is another open
+  PR's branch waits on it, even when that PR isn't in the view.
+- **`D` adds your own:** on a PR with nothing listed, it asks what the PR
+  waits on: move to that row with `j`/`k` and press Enter, or type `#123`,
+  `owner/repo#123`, or paste a URL (Tab completes). With rows marked (`v`),
+  all of them wait on the one you pick. Links you add are kept locally,
+  like snoozes, never on GitHub.
+- **`D` on a PR that has some** lists what it waits on and what waits on it:
+  `a` adds one it waits on, `b` one that waits on it, `x` removes a link
+  (a stack can't be removed, so `x` hides it; it stays listed, and `x` shows
+  it again), `o` opens it.
+
+A dependency stops a PR from merging, not from being reviewed (reviewing the
+second PR of a stack is fine):
+
+- While what it waits on is open, `merge` becomes `blocked`. Review turns stay
+  as they are, with a small score penalty (`waits on #12`).
+- What other PRs wait on gets points for each of them, so stacks rise from
+  the bottom up.
+- Once it merges, the PR gets its turn back, and an `unblocked` notification
+  says so (for your own PRs and ones that are your turn). One closed without
+  merging is flagged in red, and a PR that would otherwise be ready to merge
+  goes back to its author.
+- A PR you can't do anything about until then can be moved down until what
+  it waits on merges: `z`, then `p`.
+
+In the table, a PR right below the one it waits on is indented under it
+(`└`), like a tree; otherwise its title ends in a dimmed `⇡#12`. STAT shows
+`⇡`, and the detail pane lists each dependency with its turn and STAT, so
+you can see what's holding the chain up. Filter with `deps:` (`open`,
+`closed`, `merged`, `stack`, `manual`, `none`, or `#12`) and `blocks:` (`>0`,
+or `#12`).
 
 ## Views
 
@@ -134,7 +172,8 @@ turn:me -draft waiting:>2d repo:acme/* label:"needs review" ci:fail,pending
   `merge` (`clean`, `unstable`, `behind`, `blocked`, `conflict`, `unknown`, `queued`),
   `review`, `mine` (`unreviewed`, `stale`, `approved`, `changes`, `commented`),
   `last`, `status` (see above), `snoozed` (`hidden`, `demoted`), `waiting`,
-  `updated`, `age`, `size`, `files`, `threads`, `base`, `head`.
+  `updated`, `age`, `size`, `files`, `threads`, `base`, `head`, `deps`,
+  `blocks` (see [Dependencies](#dependencies)).
 - Flags: `draft`, `conflict`, `bot`, `mentioned`, `new`, `snoozed`, `muted`.
 - Times: `>2d`, `<3h`, `1d..1w`, or dates like `2026-09-01..2026-09-20`.
 - Sizes: `<100`, `100..400`, or `xs`, `s`, `m`, `l`, `xl`.
@@ -159,8 +198,9 @@ the breakdown; all weights are configurable.
 
 - **New** (★): someone other than you acted since you last looked. Opening a
   PR (`o`) or Space marks it seen; `N` marks everything shown as seen.
-- **Snooze** for a day, 3 days, a week, or until there's new activity (Enter
-  picks the usual one). Either key again wakes it.
+- **Snooze** for a day, 3 days, a week, until there's new activity, or until
+  what it waits on merges (Enter picks the usual one). Either key again
+  wakes it.
   - `z` moves it down, for "I know it's not my turn": it stays listed (dimmed,
     `↓`) but loses its turn, mention, and waiting points, and doesn't count,
     filter (`turn:me`), or notify as your turn. Enter: until someone else acts.
@@ -171,17 +211,18 @@ the breakdown; all weights are configurable.
 - `v` marks rows and `V` marks all; opening, copying, seen, snooze, and mute
   then apply to every marked row.
 
-This is stored locally in `$XDG_STATE_HOME/ghpr/state.json`, never on GitHub.
+This, and the dependencies you add, is stored locally in
+`$XDG_STATE_HOME/ghpr/state.json`, never on GitHub.
 
 ## Notifications
 
 While the UI is open, ghpr shows a desktop notification (`notify-send` on
 Linux, Notification Center on macOS) when a refresh brings news: by default,
 a PR became your turn (a review request, a reply to your review, a mention,
-CI breaking on your PR, ...) or one of your PRs left the merge queue, merged
-or removed. The default view (`for-me`) does the notifying, and keeps
-refreshing in the background while you look at other tabs (quietly: no
-spinner). It's marked with a 🔔 in the tab bar. `B` moves the notifying to the
+CI breaking on your PR, ...), one of your PRs left the merge queue, merged
+or removed, or what a PR waited on merged. The default view (`for-me`) does
+the notifying, and keeps refreshing in the background while you look at
+other tabs (quietly: no spinner). It's marked with a 🔔 in the tab bar. `B` moves the notifying to the
 active tab, until you quit; it uses that view's own filter and starts afresh.
 
 Each thing is announced once: a turn that flickers, or a PR that drops out
@@ -201,11 +242,12 @@ notifying view, so within `refresh_interval` (5 minutes by default).
 [notify]
 enabled = true                  # false turns them off
 view = "for-me"                 # the view that notifies (default: default_view)
-events = ["my_turn", "queue"]   # also: team, ready_to_merge, conflict, merged, opened
+events = ["my_turn", "queue", "unblocked"]   # also: team, ready_to_merge, conflict, merged, opened
 ```
 
 `team`: a review was requested from one of your teams. `ready_to_merge`,
-`conflict`, `merged`: about your own PRs. `opened`: any PR new to the view.
+`conflict`, `merged`: about your own PRs. `unblocked`: the last open PR one
+of yours (or one that's your turn) waited on merged. `opened`: any PR new to the view.
 
 ## Keys
 
@@ -219,6 +261,7 @@ events = ["my_turn", "queue"]   # also: team, ready_to_merge, conflict, merged, 
 | `f` | facets |
 | Space, `N`, `M`, `v`, `V` | seen, all seen, mute, mark, mark all |
 | `z` / `Z` | snooze: move down / hide |
+| `D` | dependencies: what it waits on, what waits on it |
 | `B` | notify from this tab (this session) |
 | `[`, `]`, Alt-1..9 | switch views |
 | `r` | refresh now |
@@ -241,7 +284,8 @@ cheap to run often. `--offline` never contacts GitHub; `--no-cache` always does.
 Template fields: `repo`, `number`, `title`, `author`, `url`, `draft`, `ci`,
 `review`, `additions`, `deletions`, `files`, `base`, `head`, `labels`,
 `created`, `updated`, `turn`, `status`, `merge`, `waiting`, `last`, `mine`, `threads`,
-`mentioned`, `score`. `{{` and `}}` are literal braces.
+`mentioned`, `score`, `deps`, `blocks`. `--json` includes `depends_on` and
+`blocks` when there are any. `{{` and `}}` are literal braces.
 
 ## Shell completion
 
@@ -288,6 +332,8 @@ small_pr_lines = 100
 ci_failing = -40
 draft = -80
 conflict = -30
+depends = -20                # waits on an open PR
+blocks = 15                  # per open PR waiting on this one
 label.urgent = 50
 repo."acme/core" = 20
 

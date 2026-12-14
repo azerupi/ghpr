@@ -137,8 +137,14 @@ pub fn build_pr(raw: RawPr, detail: Option<RawPrDetail>, viewer: &Viewer) -> Res
         author_is_bot,
         is_draft: raw.is_draft,
         labels,
+        off_default: raw
+            .repository
+            .default_branch_ref
+            .as_ref()
+            .is_some_and(|default| default.name != raw.base_ref_name),
         base_ref: raw.base_ref_name,
         head_ref: raw.head_ref_name,
+        cross_repo: raw.is_cross_repository,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
         additions: raw.additions,
@@ -161,6 +167,9 @@ pub fn build_pr(raw: RawPr, detail: Option<RawPrDetail>, viewer: &Viewer) -> Res
         mentions_me: derived.mentions_me,
         others_active_at: derived.others_active_at,
         demoted: false,
+        depends_on: Vec::new(),
+        blocks: Vec::new(),
+        turn_without_deps: None,
     })
 }
 

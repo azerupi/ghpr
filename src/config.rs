@@ -357,7 +357,10 @@ mod tests {
         use crate::notify::Event;
         let config = Config::default();
         assert!(config.notify.enabled);
-        assert_eq!(config.notify.events, [Event::MyTurn, Event::Queue]);
+        assert_eq!(
+            config.notify.events,
+            [Event::MyTurn, Event::Queue, Event::Unblocked]
+        );
         let config =
             parse("[notify]\nview = \"mine\"\nevents = [\"my_turn\", \"merged\", \"opened\"]")
                 .unwrap();

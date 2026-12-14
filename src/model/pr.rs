@@ -2,6 +2,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::RepoName;
+use super::deps::{Dep, PrRef};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pr {
@@ -17,6 +18,13 @@ pub struct Pr {
     pub labels: Vec<String>,
     pub base_ref: String,
     pub head_ref: String,
+    /// Its branch is in a fork.
+    #[serde(default)]
+    pub cross_repo: bool,
+    /// Its base isn't the repo's default branch, so it may be stacked on
+    /// another PR.
+    #[serde(default)]
+    pub off_default: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub additions: u32,
@@ -56,6 +64,16 @@ pub struct Pr {
     /// [`LocalState::mark_demoted`](crate::state::LocalState::mark_demoted)).
     #[serde(skip)]
     pub demoted: bool,
+    /// The PRs it waits on to merge first, and ones it waited on that have
+    /// merged or closed since (see [`deps`](super::deps)).
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Dep>,
+    /// The open PRs waiting on this one.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<PrRef>,
+    /// The turn it would have without its dependencies, when they changed it.
+    #[serde(skip)]
+    pub turn_without_deps: Option<Turn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +136,11 @@ pub enum CheckState {
 }
 
 impl Pr {
+    /// It waits on a PR that's still open (or not known to have merged).
+    pub fn waits(&self) -> bool {
+        self.depends_on.iter().any(|d| d.state.waiting())
+    }
+
     /// Merge queue place or merge state, in a word or two: `queue 2`,
     /// `behind`, `clean`; `-` when unknown.
     pub fn merge_status(&self) -> String {

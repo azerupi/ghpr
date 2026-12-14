@@ -11,12 +11,14 @@ use crate::cache::Cached;
 use crate::github::Client;
 use crate::github::SearchResult;
 use crate::github::types::{RawPr, RawPrDetail};
-use crate::model::{Pr, RepoName, TeamMode, Turn, Viewer, build_pr};
+use crate::model::{Link, Pr, Related, RepoName, TeamMode, Turn, Viewer, build_pr, lookups};
 use crate::progress::{Progress, Reporter};
 use crate::views::{Keep, View};
 
 pub struct Fetched {
     pub prs: Vec<Pr>,
+    /// PRs that `prs` depend on, or that depend on them, outside the view.
+    pub related: Vec<Related>,
     /// The authenticated user's login.
     pub viewer: String,
     /// Searches that matched more PRs than `limit` allowed fetching.
@@ -39,12 +41,14 @@ const RECHECKS: u32 = 3;
 
 /// `viewer` supplies the settings; its login is filled in from the API.
 /// `previous` is the last good result: it's returned (marked stale) instead
-/// of the fresh one when the search looks broken rather than empty.
+/// of the fresh one when the search looks broken rather than empty. `links`
+/// are the dependencies added by hand, whose other ends are looked up too.
 pub async fn fetch(
     client: &Client,
     view: &View,
     mut viewer: Viewer,
     previous: Option<&Cached>,
+    links: &[Link],
     limit: u32,
     reporter: &Reporter,
 ) -> Result<Fetched> {
@@ -76,6 +80,7 @@ pub async fn fetch(
     {
         return Ok(Fetched {
             prs: previous.prs.clone(),
+            related: previous.related.clone(),
             viewer: viewer.login,
             truncated: Vec::new(),
             stale_since: Some(previous.fetched_at),
@@ -117,15 +122,27 @@ pub async fn fetch(
             prs.push(pr);
         }
     }
+    // Only for drawing dependencies: not worth failing the refresh over.
+    let wanted = lookups(&prs, links);
+    let related = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        client.related(&wanted, reporter).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "couldn't look up dependencies");
+            Vec::new()
+        })
+    };
     tracing::info!(
         view = %view.name,
         prs = prs.len(),
+        related = related.len(),
         truncated = truncated.len(),
         ms = started.elapsed().as_millis() as u64,
         "fetched"
     );
     Ok(Fetched {
         prs,
+        related,
         viewer: viewer.login,
         truncated,
         stale_since: None,
@@ -317,9 +334,17 @@ mod tests {
 
         async fn run(server: &MockServer, previous: Option<&Cached>) -> Fetched {
             let client = Client::with_endpoint("secret".to_owned(), server.uri()).unwrap();
-            fetch(&client, &view(), viewer(), previous, 10, &Reporter::none())
-                .await
-                .unwrap()
+            fetch(
+                &client,
+                &view(),
+                viewer(),
+                previous,
+                &[],
+                10,
+                &Reporter::none(),
+            )
+            .await
+            .unwrap()
         }
 
         #[tokio::test]

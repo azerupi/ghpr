@@ -129,6 +129,8 @@ enum Field {
     Threads,
     Mentioned,
     Score,
+    Deps,
+    Blocks,
 }
 
 const FIELDS: &[(&str, Field)] = &[
@@ -157,6 +159,8 @@ const FIELDS: &[(&str, Field)] = &[
     ("threads", Field::Threads),
     ("mentioned", Field::Mentioned),
     ("score", Field::Score),
+    ("deps", Field::Deps),
+    ("blocks", Field::Blocks),
 ];
 
 enum Segment {
@@ -236,6 +240,24 @@ fn field_value(pr: &Pr, field: Field, weights: &ScoreWeights, now: Timestamp) ->
         Field::Threads => pr.unresolved_threads.to_string(),
         Field::Mentioned => pr.mentions_me.to_string(),
         Field::Score => score(pr, weights, now).to_string(),
+        Field::Deps => refs(
+            pr,
+            pr.depends_on
+                .iter()
+                .filter(|d| d.state != crate::model::DepState::Merged)
+                .map(|d| &d.pr),
+        ),
+        Field::Blocks => refs(pr, pr.blocks.iter()),
+    }
+}
+
+/// `#12,acme/web#3`, or `-` if there are none.
+fn refs<'a>(pr: &Pr, refs: impl Iterator<Item = &'a crate::model::PrRef>) -> String {
+    let refs: Vec<String> = refs.map(|r| r.short(&pr.repo)).collect();
+    if refs.is_empty() {
+        "-".to_owned()
+    } else {
+        refs.join(",")
     }
 }
 
@@ -396,6 +418,41 @@ blocked  ◌··✓  acme/api     7  [draft] WIP thing       ghost   +42 -8  2d 
         )
         .unwrap();
         assert_eq!(out, "acme/api#12 {bug,auth} 1d me/author 125\n");
+    }
+
+    #[test]
+    fn format_lists_dependencies() {
+        use crate::model::{Dep, DepSource, DepState};
+        let mut p = pr(12, "Title");
+        let dep = |r: &str, state| Dep {
+            pr: r.parse().unwrap(),
+            source: DepSource::Manual,
+            state,
+            title: None,
+        };
+        p.depends_on = vec![
+            dep("acme/api#7", DepState::Open),
+            dep("acme/web#3", DepState::Closed),
+            dep("acme/api#5", DepState::Merged),
+        ];
+        let template = "{deps} | {blocks}";
+        let weights = ScoreWeights::default();
+        assert_eq!(
+            format(&[p.clone()], template, &weights, now()).unwrap(),
+            "#7,acme/web#3 | -\n"
+        );
+        p.depends_on.clear();
+        p.blocks = vec!["acme/api#20".parse().unwrap()];
+        assert_eq!(
+            format(&[p.clone()], template, &weights, now()).unwrap(),
+            "- | #20\n"
+        );
+        let json = json(&[p]).unwrap();
+        assert!(
+            json.contains("\"blocks\": [\n      \"acme/api#20\"\n    ]"),
+            "{json}"
+        );
+        assert!(!json.contains("depends_on"), "left out when empty");
     }
 
     #[test]

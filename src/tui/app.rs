@@ -5,14 +5,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::widgets::TableState;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::facets;
 use super::input::LineInput;
 use crate::columns::Column;
 use crate::filter::complete::{self, Completion};
 use crate::filter::{self, Filter, toggle_term};
-use crate::model::{Pr, ScoreWeights, Turn};
+use crate::model::{
+    Dep, DepSource, Graph, Lookup, Pr, PrRef, Related, ScoreWeights, Turn, apply_deps,
+};
 use crate::notify::{self, Notice, Notifier};
 use crate::progress::Progress;
 use crate::sort::SortSpec;
@@ -39,12 +41,35 @@ pub const TOGGLES: &[(char, &str, &str)] = &[
     ('c', "-ci:fail", "hide failing CI"),
 ];
 
-/// Snooze choices: key, label, duration (`None`: until someone acts on the PR).
-pub const SNOOZES: &[(char, &str, Option<SignedDuration>)] = &[
-    ('d', "1 day", Some(SignedDuration::from_hours(24))),
-    ('3', "3 days", Some(SignedDuration::from_hours(3 * 24))),
-    ('w', "1 week", Some(SignedDuration::from_hours(7 * 24))),
-    ('u', "until there's new activity", None),
+/// How long a snooze lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnoozeFor {
+    Duration(SignedDuration),
+    /// Until someone acts on the PR.
+    Activity,
+    /// Until nothing it depends on is open.
+    Deps,
+}
+
+/// Snooze choices: key, label, how long.
+pub const SNOOZES: &[(char, &str, SnoozeFor)] = &[
+    (
+        'd',
+        "1 day",
+        SnoozeFor::Duration(SignedDuration::from_hours(24)),
+    ),
+    (
+        '3',
+        "3 days",
+        SnoozeFor::Duration(SignedDuration::from_hours(3 * 24)),
+    ),
+    (
+        'w',
+        "1 week",
+        SnoozeFor::Duration(SignedDuration::from_hours(7 * 24)),
+    ),
+    ('u', "until there's new activity", SnoozeFor::Activity),
+    ('p', "until what it waits on merges", SnoozeFor::Deps),
 ];
 
 /// The snooze Enter picks: demoting is for "not my turn until they act",
@@ -182,6 +207,14 @@ pub struct App {
     pub snoozing: Option<SnoozeMode>,
     /// The facets panel is open, with this row selected.
     pub facets: Option<usize>,
+    /// The dependency editor (`D`) is open.
+    pub deps_editor: Option<DepsEditor>,
+    /// Choosing the other end of a new dependency, in the prompt.
+    pub linking: Option<Linking>,
+    /// What's known about PRs outside the views that dependencies name.
+    pub related: BTreeMap<PrRef, Related>,
+    /// PRs just linked to, being looked up to make sure they exist.
+    checking: BTreeSet<PrRef>,
     pub show_detail: bool,
     pub show_help: bool,
     pub now: Timestamp,
@@ -221,6 +254,41 @@ pub struct Prompt {
 pub enum PromptKind {
     Filter,
     Sort,
+    /// The other end of a dependency (see [`Linking`]).
+    Link,
+}
+
+/// The dependencies of one PR, listed for editing.
+pub struct DepsEditor {
+    pub pr: PrRef,
+    pub selected: usize,
+}
+
+/// One line of the dependency editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepsRow {
+    /// The PR waits on this one.
+    DependsOn(Dep),
+    /// This one waits on the PR.
+    Blocks { pr: PrRef, source: DepSource },
+    /// A stacked dependency you hid: `from` waits on `to`.
+    Hidden { from: PrRef, to: PrRef },
+}
+
+/// Which way a new dependency goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkDir {
+    /// The subjects wait on the PR picked.
+    DependsOn,
+    /// The PR picked waits on the subject.
+    Blocks,
+}
+
+/// Picking the other end of a new dependency: move to its row and press
+/// Enter, or type its number.
+pub struct Linking {
+    pub dir: LinkDir,
+    pub subjects: Vec<PrRef>,
 }
 
 #[derive(Debug)]
@@ -246,11 +314,18 @@ pub enum Msg {
         id: String,
         result: Result<String, String>,
     },
+    /// What a [`Cmd::LookupRelated`] found.
+    Related {
+        lookups: Vec<Lookup>,
+        result: Result<Vec<Related>, String>,
+    },
 }
 
 #[derive(Debug)]
 pub struct FetchedData {
     pub prs: Vec<Pr>,
+    /// PRs outside the view that its PRs' dependencies name.
+    pub related: Vec<Related>,
     pub viewer: String,
     pub truncated: bool,
     /// `prs` are older results kept because search looked broken; `at` is
@@ -270,6 +345,8 @@ pub enum Cmd {
     Notify(Vec<Notice>),
     /// Find out what became of a PR (by node id) that left the notifying view.
     LookupPr(String),
+    /// Look up PRs a new dependency names.
+    LookupRelated(Vec<Lookup>),
     /// Try to become the instance that notifies.
     TryNotifyLock,
 }
@@ -296,6 +373,10 @@ impl App {
             prompt: None,
             snoozing: None,
             facets: None,
+            deps_editor: None,
+            linking: None,
+            related: BTreeMap::new(),
+            checking: BTreeSet::new(),
             show_detail: true,
             show_help: false,
             now,
@@ -328,6 +409,13 @@ impl App {
         t.fetched_at = Some(fetched_at);
         t.from_cache = true;
         self.recompute(tab);
+        self
+    }
+
+    /// What was looked up along with the cached views.
+    pub fn with_related(mut self, related: Vec<Related>) -> Self {
+        self.add_related(related);
+        self.recompute_all();
         self
     }
 
@@ -383,11 +471,9 @@ impl App {
     pub fn update(&mut self, msg: Msg) -> Vec<Cmd> {
         match msg {
             Msg::Key(key) if key.kind == KeyEventKind::Release => Vec::new(),
-            Msg::Key(key) if self.prompt.is_some() => {
-                self.prompt_key(key);
-                Vec::new()
-            }
+            Msg::Key(key) if self.prompt.is_some() => self.prompt_key(key),
             Msg::Key(key) if let Some(mode) = self.snoozing => self.snooze_key(key, mode),
+            Msg::Key(key) if self.deps_editor.is_some() => self.deps_key(key),
             Msg::Key(key) if self.facets.is_some() => self.facet_key(key),
             Msg::Key(key) => self.key(key),
             Msg::Tick(now) => {
@@ -441,13 +527,16 @@ impl App {
                             self.state.touch(&data.prs, data.at);
                         }
                         t.all = data.prs;
+                        self.add_related(data.related);
+                        let t = &mut self.tabs[tab];
                         t.fetched_at = Some(data.at);
                         t.from_cache = false;
                         t.truncated = data.truncated;
                         t.search_broken = data.stale;
                         t.error = None;
                         self.viewer = data.viewer;
-                        self.recompute(tab);
+                        // Dependencies reach across views.
+                        self.recompute_all();
                         let mut cmds = vec![Cmd::SaveState(self.state.clone())];
                         cmds.extend(self.notify(tab));
                         cmds
@@ -477,6 +566,7 @@ impl App {
                     None => Vec::new(),
                 }
             }
+            Msg::Related { lookups, result } => self.related_found(lookups, result),
             Msg::Flash(text) => {
                 self.flash(text);
                 Vec::new()
@@ -567,6 +657,7 @@ impl App {
             KeyCode::Char('Z') => return self.start_snooze(SnoozeMode::Hide),
             KeyCode::Char('M') => return self.toggle_mute(),
             KeyCode::Char('B') => self.notify_from_here(),
+            KeyCode::Char('D') => self.start_deps(),
             _ => {}
         }
         Vec::new()
@@ -694,23 +785,30 @@ impl App {
             KeyCode::Enter => default_snooze(mode),
             _ => return Vec::new(),
         };
-        let Some((_, label, duration)) = SNOOZES.iter().find(|(k, _, _)| *k == c) else {
+        let Some((_, label, length)) = SNOOZES.iter().find(|(k, _, _)| *k == c) else {
             return Vec::new();
         };
         let snoozes: Vec<(String, Snooze)> = self
             .targets()
             .iter()
+            // Waiting on nothing, it would wake straight away.
+            .filter(|pr| *length != SnoozeFor::Deps || pr.waits())
             .map(|pr| {
-                let snooze = match duration {
-                    Some(duration) => Snooze::Until(self.now + *duration),
-                    None => Snooze::UntilActivity {
+                let snooze = match length {
+                    SnoozeFor::Duration(duration) => Snooze::Until(self.now + *duration),
+                    SnoozeFor::Activity => Snooze::UntilActivity {
                         after: pr.others_active_at.unwrap_or(pr.created_at),
                     },
+                    SnoozeFor::Deps => Snooze::UntilDeps,
                 };
                 (pr.id.clone(), snooze)
             })
             .collect();
         if snoozes.is_empty() {
+            if *length == SnoozeFor::Deps && !self.targets().is_empty() {
+                let what = Self::describe(&self.targets());
+                self.flash(format!("{what} waits on no open PR (D adds one)"));
+            }
             return Vec::new();
         }
         let what = Self::describe(&self.targets());
@@ -824,6 +922,7 @@ impl App {
         let original = match kind {
             PromptKind::Filter => self.tab().filter_text.clone(),
             PromptKind::Sort => self.tab().sort.to_text(),
+            PromptKind::Link => String::new(),
         };
         self.prompt = Some(Prompt {
             kind,
@@ -836,9 +935,44 @@ impl App {
         self.refresh_completion();
     }
 
+    /// Keys while a prompt is open. Picking a dependency also moves through
+    /// the table until something is typed, and Enter picks the row.
+    fn prompt_key(&mut self, key: KeyEvent) -> Vec<Cmd> {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return Vec::new();
+        };
+        if prompt.kind == PromptKind::Link {
+            let empty = prompt.input.text().is_empty();
+            let half_page = (self.page_rows / 2).max(1) as isize;
+            let tab = &mut self.tabs[self.active];
+            match (key.code, prompt.menu) {
+                (KeyCode::Char('j') | KeyCode::Down, None) if empty => tab.move_by(1),
+                (KeyCode::Char('k') | KeyCode::Up, None) if empty => tab.move_by(-1),
+                (KeyCode::PageDown, None) => tab.move_by(half_page * 2),
+                (KeyCode::PageUp, None) => tab.move_by(-half_page * 2),
+                (KeyCode::Char('g') | KeyCode::Home, None) if empty => tab.select(0),
+                (KeyCode::Char('G') | KeyCode::End, None) if empty => {
+                    tab.select(tab.prs.len().saturating_sub(1));
+                }
+                (KeyCode::Esc, None) => {
+                    self.prompt = None;
+                    self.linking = None;
+                }
+                (KeyCode::Enter, None) => {
+                    let text = prompt.input.text().to_owned();
+                    return self.finish_link(&text);
+                }
+                _ => self.edit_prompt(key),
+            }
+            return Vec::new();
+        }
+        self.edit_prompt(key);
+        Vec::new()
+    }
+
     /// Editing applies live whenever the text is valid; Enter keeps it, Esc undoes it.
     /// Tab completes, opening a menu when there are several choices.
-    fn prompt_key(&mut self, key: KeyEvent) {
+    fn edit_prompt(&mut self, key: KeyEvent) {
         let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
@@ -972,6 +1106,7 @@ impl App {
                 Some(&self.state),
             ),
             PromptKind::Sort => complete::sort(text, cursor),
+            PromptKind::Link => complete::refs(text, &self.link_candidates()),
         };
         if let Some(prompt) = self.prompt.as_mut() {
             prompt.completion = completion;
@@ -1004,6 +1139,10 @@ impl App {
             .as_ref()
             .is_some_and(Completion::is_incomplete);
         let (kind, text) = (prompt.kind, prompt.input.text().to_owned());
+        // A reference only means something once it's chosen.
+        if kind == PromptKind::Link {
+            return;
+        }
         let error = if incomplete {
             None
         } else {
@@ -1023,6 +1162,7 @@ impl App {
                 tab.filter_text = text.trim().to_owned();
             }
             PromptKind::Sort => tab.sort = SortSpec::parse(text)?,
+            PromptKind::Link => return Ok(()),
         }
         self.recompute(self.active);
         Ok(())
@@ -1107,6 +1247,346 @@ impl App {
         vec![Cmd::Notify(notices)]
     }
 
+    // --- Dependencies (D) ---
+
+    /// Every PR the views hold, and what's known about the PRs they depend on.
+    pub fn graph(&self) -> Graph {
+        Graph::new(
+            self.tabs.iter().flat_map(|t| t.all.iter()),
+            self.related.values(),
+            self.state.links(),
+        )
+    }
+
+    /// The PR with this number in any view, with everything fetched about it.
+    pub fn find_pr(&self, r: &PrRef) -> Option<&Pr> {
+        self.tabs
+            .iter()
+            .flat_map(|t| t.all.iter())
+            .find(|pr| pr.number == r.number && pr.repo == r.repo)
+    }
+
+    fn add_related(&mut self, related: Vec<Related>) {
+        for r in related {
+            self.related.insert(r.pr.clone(), r);
+        }
+    }
+
+    /// With rows marked, pick what they wait on. Otherwise list the selected
+    /// PR's dependencies, or pick one straight away if it has none.
+    fn start_deps(&mut self) {
+        let targets: Vec<PrRef> = self.targets().into_iter().map(PrRef::of).collect();
+        let [one] = targets.as_slice() else {
+            if !targets.is_empty() {
+                self.start_linking(LinkDir::DependsOn, targets);
+            }
+            return;
+        };
+        self.deps_editor = Some(DepsEditor {
+            pr: one.clone(),
+            selected: 0,
+        });
+        if self.deps_rows().is_empty() {
+            self.deps_editor = None;
+            self.start_linking(LinkDir::DependsOn, targets);
+        }
+    }
+
+    /// The editor's lines: what the PR waits on, what waits on it, and
+    /// stacked dependencies you hid.
+    pub fn deps_rows(&self) -> Vec<DepsRow> {
+        let Some(editor) = &self.deps_editor else {
+            return Vec::new();
+        };
+        let graph = self.graph();
+        let mut rows: Vec<DepsRow> = graph
+            .depends_on(&editor.pr)
+            .into_iter()
+            .map(DepsRow::DependsOn)
+            .collect();
+        rows.extend(
+            graph
+                .dependents(&editor.pr)
+                .into_iter()
+                .map(|(pr, source)| DepsRow::Blocks { pr, source }),
+        );
+        rows.extend(
+            graph
+                .hidden(&editor.pr)
+                .into_iter()
+                .map(|(from, to)| DepsRow::Hidden { from, to }),
+        );
+        rows
+    }
+
+    fn deps_key(&mut self, key: KeyEvent) -> Vec<Cmd> {
+        let Some(editor) = self.deps_editor.as_ref() else {
+            return Vec::new();
+        };
+        let (pr, selected) = (editor.pr.clone(), editor.selected);
+        let rows = self.deps_rows();
+        let last = rows.len().saturating_sub(1);
+        let selected = selected.min(last);
+        let select = |app: &mut App, i: usize| {
+            if let Some(editor) = app.deps_editor.as_mut() {
+                editor.selected = i;
+            }
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => select(self, (selected + 1).min(last)),
+            KeyCode::Char('k') | KeyCode::Up => select(self, selected.saturating_sub(1)),
+            KeyCode::Char('a') => self.start_linking(LinkDir::DependsOn, vec![pr]),
+            KeyCode::Char('b') => self.start_linking(LinkDir::Blocks, vec![pr]),
+            KeyCode::Char('o') => {
+                if let Some(row) = rows.get(selected) {
+                    let other = match row {
+                        DepsRow::DependsOn(dep) => &dep.pr,
+                        DepsRow::Blocks { pr, .. } => pr,
+                        DepsRow::Hidden { from, to } => {
+                            if *from == pr {
+                                to
+                            } else {
+                                from
+                            }
+                        }
+                    };
+                    let url = self.related.get(other).map_or_else(
+                        || format!("https://github.com/{}/pull/{}", other.repo, other.number),
+                        |r| r.url.clone(),
+                    );
+                    return vec![Cmd::Open(url)];
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete => {
+                let Some(row) = rows.get(selected) else {
+                    return Vec::new();
+                };
+                let now = self.now;
+                let short = |r: &PrRef| r.short(&pr.repo);
+                let text = match row {
+                    DepsRow::DependsOn(dep) => {
+                        self.remove_link(&pr, &dep.pr, dep.source, now);
+                        format!("{} no longer waits on {}", short(&pr), short(&dep.pr))
+                    }
+                    DepsRow::Blocks { pr: from, source } => {
+                        self.remove_link(from, &pr, *source, now);
+                        format!("{} no longer waits on {}", short(from), short(&pr))
+                    }
+                    DepsRow::Hidden { from, to } => {
+                        self.state.hide_link(from, to, false, now);
+                        format!("{} waits on {} again (stack)", short(from), short(to))
+                    }
+                };
+                self.flash(text);
+                let cmds = self.changed_links();
+                let n = self.deps_rows().len();
+                if let Some(editor) = self.deps_editor.as_mut() {
+                    editor.selected = selected.min(n.saturating_sub(1));
+                }
+                return cmds;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('D') => {
+                self.deps_editor = None;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Links you added go; stacked dependencies are hidden (and can be shown
+    /// again from the editor).
+    fn remove_link(&mut self, from: &PrRef, to: &PrRef, source: DepSource, now: Timestamp) {
+        match source {
+            DepSource::Manual => self.state.unlink(from, to),
+            DepSource::Stack => self.state.hide_link(from, to, true, now),
+        }
+    }
+
+    fn start_linking(&mut self, dir: LinkDir, subjects: Vec<PrRef>) {
+        self.linking = Some(Linking { dir, subjects });
+        self.open_prompt(PromptKind::Link);
+    }
+
+    /// PRs to suggest in the link prompt: every one known, but the subjects.
+    fn link_candidates(&self) -> Vec<(String, String)> {
+        let Some(linking) = &self.linking else {
+            return Vec::new();
+        };
+        let Some(home) = linking.subjects.first().map(|s| &s.repo) else {
+            return Vec::new();
+        };
+        let graph = self.graph();
+        let mut known: Vec<&Related> = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.all.iter())
+            .filter_map(|pr| graph.info(&PrRef::of(pr)))
+            .chain(self.related.values())
+            .filter(|r| r.state.waiting() && !linking.subjects.contains(&r.pr))
+            .collect();
+        // Same repo first, then by number.
+        known.sort_by(|a, b| {
+            (
+                a.pr.repo != *home,
+                &a.pr.repo,
+                std::cmp::Reverse(a.pr.number),
+            )
+                .cmp(&(
+                    b.pr.repo != *home,
+                    &b.pr.repo,
+                    std::cmp::Reverse(b.pr.number),
+                ))
+        });
+        known.dedup_by(|a, b| a.pr == b.pr);
+        known
+            .into_iter()
+            .map(|r| (r.pr.short(home), r.title.clone()))
+            .collect()
+    }
+
+    /// Link the subjects to the PR typed, or the selected row's if nothing
+    /// was typed. Errors stay in the prompt.
+    fn finish_link(&mut self, text: &str) -> Vec<Cmd> {
+        match self.link(text) {
+            Ok(cmds) => cmds,
+            Err(error) => {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.error = Some(error);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn link(&mut self, text: &str) -> Result<Vec<Cmd>, String> {
+        let Some(linking) = &self.linking else {
+            return Ok(Vec::new());
+        };
+        let (dir, subjects) = (linking.dir, linking.subjects.clone());
+        let home = subjects[0].repo.clone();
+        let graph = self.graph();
+        let other = if text.trim().is_empty() {
+            PrRef::of(self.selected().ok_or("no PR selected")?)
+        } else {
+            let typed = PrRef::parse_in(text, &home)?;
+            // As GitHub spells it, when it's known; lookups fix the rest.
+            graph.canonical(&typed).cloned().unwrap_or(typed)
+        };
+        let mut pairs = Vec::new();
+        for subject in subjects.iter().filter(|s| **s != other) {
+            let (from, to) = match dir {
+                LinkDir::DependsOn => (subject, &other),
+                LinkDir::Blocks => (&other, subject),
+            };
+            if graph.linked(from, to).is_some() {
+                continue;
+            }
+            if graph.would_cycle(from, to) {
+                return Err(format!(
+                    "{} already waits on {}",
+                    to.short(&home),
+                    from.short(&home)
+                ));
+            }
+            pairs.push((from.clone(), to.clone()));
+        }
+        if pairs.is_empty() {
+            return Err(if subjects == [other.clone()] {
+                "a PR can't wait on itself; pick another row".to_owned()
+            } else {
+                "already linked".to_owned()
+            });
+        }
+        for (from, to) in &pairs {
+            self.state.link(from, to, self.now);
+        }
+        let subject = match subjects.as_slice() {
+            [one] => one.short(&home),
+            many => format!("{} PRs", many.len()),
+        };
+        let other_short = other.short(&home);
+        self.flash(match dir {
+            LinkDir::DependsOn if pairs.len() > 1 => format!("{subject} now wait on {other_short}"),
+            LinkDir::DependsOn => format!("{subject} now waits on {other_short}"),
+            LinkDir::Blocks => format!("{other_short} now waits on {subject}"),
+        });
+        self.prompt = None;
+        self.linking = None;
+        self.tab_mut().marked.clear();
+
+        let mut cmds = self.changed_links();
+        if graph.info(&other).is_none() {
+            self.checking.insert(other.clone());
+            cmds.push(Cmd::LookupRelated(vec![Lookup::Pr(other)]));
+        }
+        Ok(cmds)
+    }
+
+    /// What a lookup of linked PRs found. A PR just linked to that doesn't
+    /// exist is unlinked again.
+    fn related_found(
+        &mut self,
+        lookups: Vec<Lookup>,
+        result: Result<Vec<Related>, String>,
+    ) -> Vec<Cmd> {
+        let asked: Vec<PrRef> = lookups
+            .into_iter()
+            .filter_map(|l| match l {
+                Lookup::Pr(r) => Some(r),
+                Lookup::Head { .. } => None,
+            })
+            .collect();
+        let found = match result {
+            Ok(found) => found,
+            Err(error) => {
+                for r in &asked {
+                    self.checking.remove(r);
+                }
+                self.flash(format!("couldn't look up {}: {error}", list(&asked)));
+                return Vec::new();
+            }
+        };
+        let mut missing = Vec::new();
+        for r in asked {
+            if !self.checking.remove(&r) {
+                continue;
+            }
+            match found.iter().find(|f| f.pr.same(&r)) {
+                // Typed in another case than GitHub's: keep GitHub's.
+                Some(f) if f.pr != r => self.state.rename_in_links(&r, &f.pr),
+                Some(_) => {}
+                None => missing.push(r),
+            }
+        }
+        self.add_related(found);
+        for r in &missing {
+            let links: Vec<(PrRef, PrRef)> = self
+                .state
+                .links()
+                .iter()
+                .filter(|l| !l.hide && (l.from == *r || l.to == *r))
+                .map(|l| (l.from.clone(), l.to.clone()))
+                .collect();
+            for (from, to) in links {
+                self.state.unlink(&from, &to);
+            }
+        }
+        if !missing.is_empty() {
+            self.flash(format!(
+                "no pull request {}; dependency removed",
+                list(&missing)
+            ));
+        }
+        self.changed_links()
+    }
+
+    /// Links changed: every view may look different.
+    fn changed_links(&mut self) -> Vec<Cmd> {
+        self.recompute_all();
+        vec![Cmd::SaveState(self.state.clone())]
+    }
+
     // --- Helpers ---
 
     fn fetch(&mut self, index: usize) -> Vec<Cmd> {
@@ -1133,14 +1613,23 @@ impl App {
         }
     }
 
+    fn recompute_all(&mut self) {
+        for index in 0..self.tabs.len() {
+            self.recompute(index);
+        }
+    }
+
     /// Re-filter and re-sort a tab, keeping the same PR selected if it's still shown.
     fn recompute(&mut self, index: usize) {
+        let graph = self.graph();
         let ctx = filter::Context {
             viewer: &self.viewer,
             now: self.now,
             local: Some(&self.state),
         };
         let tab = &mut self.tabs[index];
+        // Before the snoozes: one can last until the dependencies merge.
+        apply_deps(&mut tab.all, &graph, &self.viewer);
         self.state.mark_demoted(&mut tab.all, self.now);
         let selected_id = tab.selected().map(|pr| pr.id.clone());
         let old_index = tab.table.selected().unwrap_or(0);
@@ -1162,6 +1651,14 @@ impl App {
         let present: BTreeSet<&str> = tab.all.iter().map(|pr| pr.id.as_str()).collect();
         tab.marked.retain(|id| present.contains(id.as_str()));
     }
+}
+
+/// `#12, acme/web#3`
+fn list(refs: &[PrRef]) -> String {
+    refs.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -1232,6 +1729,7 @@ pub mod tests {
             tab,
             result: Ok(FetchedData {
                 prs,
+                related: Vec::new(),
                 viewer: "me".into(),
                 truncated: false,
                 stale: false,
@@ -1358,6 +1856,7 @@ pub mod tests {
             tab: 0,
             result: Ok(FetchedData {
                 prs: [1, 2].into_iter().map(pr).collect(),
+                related: Vec::new(),
                 viewer: "me".into(),
                 truncated: false,
                 stale: true,
@@ -2168,6 +2667,288 @@ pub mod tests {
             !cmds
                 .iter()
                 .any(|c| matches!(c, Cmd::Notify(_) | Cmd::LookupPr(_)))
+        );
+    }
+
+    // --- Dependencies ---
+
+    fn r(s: &str) -> PrRef {
+        s.parse().unwrap()
+    }
+
+    fn deps_of(app: &App, n: u64) -> Vec<(String, crate::model::DepState)> {
+        let pr = app.find_pr(&r(&format!("acme/api#{n}"))).unwrap();
+        pr.depends_on
+            .iter()
+            .map(|d| (d.pr.to_string(), d.state))
+            .collect()
+    }
+
+    fn prompt_error(app: &App) -> Option<String> {
+        app.prompt.as_ref().and_then(|p| p.error.clone())
+    }
+
+    #[test]
+    fn d_picks_what_the_pr_waits_on_by_moving_to_it() {
+        let mut app = app_with(3);
+        let mut ready = pr(1);
+        ready.turn = Turn::Merge;
+        app.update(fetched(vec![ready, pr(2), pr(3)]));
+        app.update(char('D'));
+        assert_eq!(
+            prompt(&app).kind,
+            PromptKind::Link,
+            "nothing to list: pick straight away"
+        );
+        app.update(char('j'));
+        app.update(char('j'));
+        assert_eq!(selected_number(&app), Some(3), "j moves through the table");
+        let cmds = app.update(key(KeyCode::Enter));
+        assert!(app.prompt.is_none());
+        assert!(saves_state(&cmds));
+        assert!(
+            !cmds.iter().any(|c| matches!(c, Cmd::LookupRelated(_))),
+            "already known: {cmds:?}"
+        );
+        assert_eq!(
+            deps_of(&app, 1),
+            [("acme/api#3".to_owned(), crate::model::DepState::Open)]
+        );
+        let one = app.find_pr(&r("acme/api#1")).unwrap();
+        assert_eq!(one.turn, Turn::Blocked, "can't merge before #3");
+        let three = app.find_pr(&r("acme/api#3")).unwrap();
+        assert_eq!(three.blocks, [r("acme/api#1")]);
+        assert_eq!(app.flash.as_ref().unwrap().0, "#1 now waits on #3");
+    }
+
+    #[test]
+    fn typed_references_are_looked_up_and_dropped_if_missing() {
+        let mut app = app_with(2);
+        app.update(char('D'));
+        typing(&mut app, "acme/web#9");
+        let cmds = app.update(key(KeyCode::Enter));
+        let lookup = vec![Lookup::Pr(r("acme/web#9"))];
+        assert!(
+            cmds.contains(&Cmd::LookupRelated(lookup.clone())),
+            "{cmds:?}"
+        );
+        assert_eq!(
+            deps_of(&app, 1),
+            [("acme/web#9".to_owned(), crate::model::DepState::Unknown)]
+        );
+
+        let cmds = app.update(Msg::Related {
+            lookups: lookup,
+            result: Ok(Vec::new()),
+        });
+        assert!(saves_state(&cmds));
+        assert!(deps_of(&app, 1).is_empty(), "no such PR");
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("no pull request acme/web#9")
+        );
+
+        // One that exists takes the state it was found in.
+        app.update(char('D'));
+        typing(&mut app, "#7");
+        let lookups = match app.update(key(KeyCode::Enter)).pop() {
+            Some(Cmd::LookupRelated(l)) => l,
+            other => panic!("{other:?}"),
+        };
+        let mut found = crate::model::Related::of(&pr(7));
+        found.state = crate::model::DepState::Merged;
+        app.update(Msg::Related {
+            lookups,
+            result: Ok(vec![found]),
+        });
+        assert_eq!(
+            deps_of(&app, 1),
+            [("acme/api#7".to_owned(), crate::model::DepState::Merged)]
+        );
+    }
+
+    #[test]
+    fn references_take_githubs_spelling() {
+        let mut app = app_with(3);
+        app.update(char('D'));
+        typing(&mut app, "ACME/Api#3");
+        let cmds = app.update(key(KeyCode::Enter));
+        assert!(!cmds.iter().any(|c| matches!(c, Cmd::LookupRelated(_))));
+        assert_eq!(deps_of(&app, 1)[0].0, "acme/api#3");
+
+        app.update(char('j'));
+        app.update(char('D'));
+        typing(&mut app, "ACME/Web#9");
+        let lookups = match app.update(key(KeyCode::Enter)).pop() {
+            Some(Cmd::LookupRelated(l)) => l,
+            other => panic!("{other:?}"),
+        };
+        let mut found = crate::model::Related::of(&pr(9));
+        found.pr = r("acme/web#9");
+        app.update(Msg::Related {
+            lookups,
+            result: Ok(vec![found]),
+        });
+        assert_eq!(
+            deps_of(&app, 2),
+            [("acme/web#9".to_owned(), crate::model::DepState::Open)],
+            "kept, and spelled like GitHub does"
+        );
+        assert_eq!(app.state.links()[1].to, r("acme/web#9"));
+    }
+
+    #[test]
+    fn bad_links_are_refused_in_the_prompt() {
+        let mut app = app_with(2);
+        app.update(char('D'));
+        app.update(key(KeyCode::Enter));
+        assert_eq!(
+            prompt_error(&app).as_deref(),
+            Some("a PR can't wait on itself; pick another row")
+        );
+        typing(&mut app, "nonsense");
+        app.update(key(KeyCode::Enter));
+        assert!(prompt_error(&app).unwrap().starts_with("expected #123"));
+        app.update(key(KeyCode::Esc));
+        assert!(app.prompt.is_none() && app.linking.is_none());
+
+        // 1 waits on 2, so 2 can't wait on 1.
+        app.update(char('D'));
+        typing(&mut app, "#2");
+        app.update(key(KeyCode::Enter));
+        app.update(char('j'));
+        app.update(char('D'));
+        app.update(char('a'));
+        typing(&mut app, "#1");
+        app.update(key(KeyCode::Enter));
+        assert_eq!(
+            prompt_error(&app).as_deref(),
+            Some("#1 already waits on #2")
+        );
+    }
+
+    #[test]
+    fn marked_rows_all_wait_on_the_one_picked() {
+        let mut app = app_with(4);
+        app.update(char('v'));
+        app.update(char('v'));
+        app.update(char('D'));
+        assert_eq!(app.linking.as_ref().unwrap().subjects.len(), 2);
+        app.update(char('j'));
+        assert_eq!(selected_number(&app), Some(4));
+        app.update(key(KeyCode::Enter));
+        for n in [1, 2] {
+            assert_eq!(deps_of(&app, n).len(), 1, "#{n}");
+        }
+        assert!(app.tab().marked.is_empty());
+        assert_eq!(app.find_pr(&r("acme/api#4")).unwrap().blocks.len(), 2);
+    }
+
+    /// #2 is stacked on #1.
+    fn stack() -> App {
+        let mut app = app_with(0);
+        let mut one = pr(1);
+        one.head_ref = "one".into();
+        let mut two = pr(2);
+        two.base_ref = "one".into();
+        app.update(fetched(vec![one, two, pr(3)]));
+        app
+    }
+
+    #[test]
+    fn the_editor_removes_links_and_hides_stacks() {
+        let mut app = stack();
+        assert_eq!(deps_of(&app, 2).len(), 1, "found from the branches");
+        app.update(char('j'));
+        app.update(char('D'));
+        assert!(app.deps_editor.is_some(), "has something to list");
+        assert!(matches!(
+            &app.deps_rows()[..],
+            [DepsRow::DependsOn(d)] if d.source == DepSource::Stack
+        ));
+
+        // Add one by hand: 3 waits on 2.
+        app.update(char('b'));
+        typing(&mut app, "#3");
+        app.update(key(KeyCode::Enter));
+        assert!(app.deps_editor.is_some(), "back to the list");
+        assert_eq!(app.deps_rows().len(), 2);
+
+        // x hides the stack, which stays listed so it can come back.
+        let cmds = app.update(char('x'));
+        assert!(saves_state(&cmds));
+        assert!(deps_of(&app, 2).is_empty());
+        assert!(matches!(
+            &app.deps_rows()[..],
+            [DepsRow::Blocks { .. }, DepsRow::Hidden { .. }]
+        ));
+        app.update(char('j'));
+        app.update(char('x'));
+        assert_eq!(deps_of(&app, 2).len(), 1, "shown again");
+
+        // The manual one goes for good.
+        assert!(matches!(
+            app.deps_rows()[app.deps_editor.as_ref().unwrap().selected],
+            DepsRow::Blocks { .. }
+        ));
+        app.update(char('x'));
+        assert!(deps_of(&app, 3).is_empty());
+        assert_eq!(app.deps_rows().len(), 1);
+        app.update(key(KeyCode::Esc));
+        assert!(app.deps_editor.is_none());
+    }
+
+    #[test]
+    fn snoozing_until_what_it_waits_on_merges() {
+        let mut app = stack();
+        app.update(char('z'));
+        app.update(char('p'));
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("waits on no open PR")
+        );
+        app.update(char('j'));
+        app.update(char('z'));
+        app.update(char('p'));
+        assert!(app.find_pr(&r("acme/api#2")).unwrap().demoted);
+        // #1 merged: it leaves the view and #2 is retargeted.
+        let mut two = pr(2);
+        two.base_ref = "main".into();
+        app.update(fetched(vec![two, pr(3)]));
+        assert!(!app.find_pr(&r("acme/api#2")).unwrap().demoted, "woken");
+    }
+
+    #[test]
+    fn unblocking_notifies() {
+        let mut settings = settings("for-me", false);
+        settings.notify = Some(NotifySettings {
+            tab: 0,
+            events: vec![crate::notify::Event::Unblocked],
+            filter: String::new(),
+        });
+        let mut app = App::new(settings, now());
+        app.update(Msg::NotifyLock(true));
+        let mut one = pr(1);
+        one.head_ref = "one".into();
+        let mut two = pr(2);
+        two.base_ref = "one".into();
+        two.turn = Turn::Merge;
+        app.update(fetched(vec![one, two.clone()]));
+        assert_eq!(app.find_pr(&r("acme/api#2")).unwrap().turn, Turn::Blocked);
+
+        two.base_ref = "main".into();
+        let cmds = app.update(fetched(vec![two]));
+        assert_eq!(app.find_pr(&r("acme/api#2")).unwrap().turn, Turn::Merge);
+        assert!(
+            matches!(&cmds[..], [_, Cmd::Notify(n)] if n[0].title == "Unblocked · acme/api#2"
+                && n[0].body.ends_with("#1 is out of the way; now targets main")),
+            "{cmds:?}"
         );
     }
 }

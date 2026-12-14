@@ -6,13 +6,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, PromptKind, SNOOZES, Tab, default_snooze};
+use super::app::{App, DepsRow, LinkDir, PromptKind, SNOOZES, Tab, default_snooze};
 use crate::columns::{self, Column};
 use crate::filter::Mark;
 use crate::model::{
     CiState, MergeState, Mergeable, Pr, QueueState, ReviewDecision, ReviewState, Reviewer, Turn,
 };
-use crate::model::{Role, ScoreWeights, Tone, breakdown, slots};
+use crate::model::{DepState, PrRef, Role, ScoreWeights, Tone, breakdown, slots};
 use crate::output::{age, span};
 use crate::progress::{STALL_SECS, elapsed};
 use crate::state::{Flags, Snooze, SnoozeMode};
@@ -24,8 +24,9 @@ const WAIT_CRIT_SECS: i64 = 5 * 86_400;
 const DETAIL_HEIGHT: u16 = 8;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
+    let deps = app.selected().and_then(|pr| deps_line(app, pr));
     let detail_height = if app.show_detail && app.selected().is_some() {
-        DETAIL_HEIGHT
+        DETAIL_HEIGHT + u16::from(deps.is_some())
     } else {
         0
     };
@@ -49,12 +50,24 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     };
     render_table(frame, app, table);
     if let Some(pr) = app.selected().filter(|_| detail_height > 0) {
-        render_detail(frame, pr, app.flags(pr), &app.weights, app.now, detail);
+        render_detail(
+            frame,
+            pr,
+            app.flags(pr),
+            deps,
+            &app.weights,
+            app.now,
+            detail,
+        );
     }
     render_status(frame, app, status);
     render_menu(frame, app, status);
     if let Some(mode) = app.snoozing {
         render_snooze(frame, mode);
+    }
+    // Hidden while picking, so the table shows where the cursor is.
+    if app.deps_editor.is_some() && app.prompt.is_none() {
+        render_deps_editor(frame, app);
     }
     if app.show_help {
         render_help(frame);
@@ -207,14 +220,22 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|((c, w), _)| (*c, *w))
         .collect();
 
+    let depths = stack_depths(&tab.prs);
     let rows: Vec<Row> = tab
         .prs
         .iter()
-        .map(|pr| {
+        .enumerate()
+        .map(|(i, pr)| {
             let flags = app.flags(pr);
+            // What it hangs from: the nearest row above, one level up.
+            let parent = (depths[i] > 0)
+                .then(|| (0..i).rev().find(|&j| depths[j] + 1 == depths[i]))
+                .flatten()
+                .map(|j| PrRef::of(&tab.prs[j]));
             let cells = std::iter::once(Cell::from(marker(flags))).chain(with_borders(
-                shown.iter().map(|(column, width)| {
-                    cell(
+                shown.iter().map(|(column, width)| match column {
+                    Column::Title => title_cell(pr, depths[i], parent.as_ref()),
+                    _ => cell(
                         *column,
                         *width,
                         pr,
@@ -222,7 +243,7 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                         &app.viewer,
                         &app.weights,
                         app.now,
-                    )
+                    ),
                 }),
                 border_cell,
             ));
@@ -267,6 +288,58 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .column_spacing(1)
         .row_highlight_style(Style::new().bg(Color::Indexed(237)));
     frame.render_stateful_widget(table, area, &mut app.tabs[active].table);
+}
+
+/// How deep in a stack each row is drawn: a row right under (the rest of)
+/// the PR it waits on is indented below it, like a tree. Rows sorted apart
+/// from what they wait on stay at the top level.
+fn stack_depths(prs: &[Pr]) -> Vec<usize> {
+    let mut depths = Vec::with_capacity(prs.len());
+    // The rows above that the next one could hang from, outermost first.
+    let mut path: Vec<(PrRef, usize)> = Vec::new();
+    for pr in prs {
+        let waits_on = |r: &PrRef| {
+            pr.depends_on
+                .iter()
+                .any(|d| d.state.waiting() && d.pr == *r)
+        };
+        while path.last().is_some_and(|(r, _)| !waits_on(r)) {
+            path.pop();
+        }
+        let depth = path.last().map_or(0, |(_, d)| d + 1);
+        depths.push(depth);
+        if depth == 0 {
+            path.clear();
+        }
+        path.push((PrRef::of(pr), depth));
+    }
+    depths
+}
+
+/// The title, indented under the PR it's stacked on, and followed by what
+/// else it waits on.
+fn title_cell(pr: &Pr, depth: usize, parent: Option<&PrRef>) -> Cell<'static> {
+    let mut spans = Vec::new();
+    if depth > 0 {
+        spans.push(format!("{}└ ", "  ".repeat(depth - 1)).dark_gray());
+    }
+    if pr.is_draft {
+        spans.push("draft ".dark_gray().italic());
+    }
+    spans.push(Span::raw(pr.title.clone()));
+    let others: Vec<String> = pr
+        .depends_on
+        .iter()
+        .filter(|d| d.state.waiting() && Some(&d.pr) != parent)
+        .map(|d| d.pr.short(&pr.repo))
+        .collect();
+    if !others.is_empty() {
+        spans.push(format!("  ⇡{}", others.join(" ⇡")).dark_gray());
+    }
+    if pr.depends_on.iter().any(|d| d.state == DepState::Closed) {
+        spans.push("  ⇡ closed".red());
+    }
+    Cell::from(Line::from(spans))
 }
 
 /// Space between two columns: a faint border with a space on each side.
@@ -512,10 +585,12 @@ fn review_span(decision: Option<ReviewDecision>) -> Span<'static> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_detail(
     frame: &mut Frame,
     pr: &Pr,
     flags: Flags,
+    deps: Option<Line<'static>>,
     weights: &ScoreWeights,
     now: Timestamp,
     area: Rect,
@@ -578,6 +653,9 @@ fn render_detail(
         Some(Snooze::UntilActivity { .. }) => {
             turn_line.push(dim(format!(" · {snoozed} until there's new activity")));
         }
+        Some(Snooze::UntilDeps) => {
+            turn_line.push(dim(format!(" · {snoozed} until what it waits on merges")));
+        }
         None => {}
     }
     if flags.muted {
@@ -630,6 +708,7 @@ fn render_detail(
         status_line.push(Span::raw(format!(" {}", slot.meaning)));
     }
     lines.push(Line::from(status_line));
+    lines.extend(deps);
 
     let mut health = vec![
         Span::raw("CI: "),
@@ -657,6 +736,51 @@ fn render_detail(
         Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
         area,
     );
+}
+
+/// What the PR waits on, each with where it stands, and what waits on it.
+fn deps_line(app: &App, pr: &Pr) -> Option<Line<'static>> {
+    if pr.depends_on.is_empty() && pr.blocks.is_empty() {
+        return None;
+    }
+    let dim = |s: String| Span::styled(s, Style::new().dark_gray());
+    let mut spans = Vec::new();
+    if !pr.depends_on.is_empty() {
+        spans.push(Span::raw("Waits on: "));
+    }
+    for (i, dep) in pr.depends_on.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" · "));
+        }
+        spans.push(match dep.state {
+            DepState::Open => "⇡".yellow(),
+            DepState::Unknown => "·".dark_gray(),
+            DepState::Merged => "✓".green(),
+            DepState::Closed => "✗".red(),
+        });
+        spans.push(format!(" {}", dep.pr.short(&pr.repo)).bold());
+        if let Some(title) = &dep.title {
+            spans.push(Span::raw(format!(" {}", clip(title, 40))));
+        }
+        match app.find_pr(&dep.pr).filter(|_| dep.state == DepState::Open) {
+            // Where the PR it waits on stands, so you know whom to nudge.
+            Some(other) => {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(other.turn.label(), turn_style(other.turn)));
+                spans.push(Span::raw(" "));
+                spans.extend(status_line(other).spans);
+            }
+            None => spans.push(dim(format!(" {}", dep.state.label()))),
+        }
+        spans.push(dim(format!(" ({})", dep.source.label())));
+    }
+    if !pr.blocks.is_empty() {
+        let blocks: Vec<String> = pr.blocks.iter().map(|b| b.short(&pr.repo)).collect();
+        let sep = if pr.depends_on.is_empty() { "" } else { " · " };
+        spans.push(Span::raw(format!("{sep}Blocks: ")));
+        spans.push(blocks.join(", ").cyan());
+    }
+    Some(Line::from(spans))
 }
 
 /// The merge queue place, or what stands between the PR and merging.
@@ -710,9 +834,11 @@ fn my_review_verb(state: ReviewState) -> &'static str {
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(prompt) = &app.prompt {
+        let label = link_label(app);
         let label = match prompt.kind {
             PromptKind::Filter => "/",
             PromptKind::Sort => "sort: ",
+            PromptKind::Link => label.as_str(),
         };
         let text = prompt.input.text();
         let before: String = text.chars().take(prompt.input.cursor()).collect();
@@ -733,6 +859,10 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             spans.push(format!("  {error}").red());
         } else if !ghost.is_empty() {
             spans.push("  Tab to complete".dark_gray());
+        } else if prompt.kind == PromptKind::Link && text.is_empty() {
+            spans.push(
+                "  j/k pick a row, Enter · or type #123, owner/repo#123, a URL · Esc".dark_gray(),
+            );
         }
         frame.render_widget(Line::from(spans), area);
         let x = area.x + (label.width() + before.width()) as u16;
@@ -825,6 +955,121 @@ fn render_snooze(frame: &mut Frame, mode: SnoozeMode) {
     );
 }
 
+/// What the link prompt asks: `#12 waits on: `.
+fn link_label(app: &App) -> String {
+    let Some(linking) = &app.linking else {
+        return String::new();
+    };
+    let home = &app
+        .tab()
+        .selected()
+        .map_or_else(|| linking.subjects[0].repo.clone(), |pr| pr.repo.clone());
+    match (linking.dir, linking.subjects.as_slice()) {
+        (LinkDir::DependsOn, [one]) => format!("{} waits on: ", one.short(home)),
+        (LinkDir::DependsOn, many) => format!("{} PRs wait on: ", many.len()),
+        (LinkDir::Blocks, subjects) => format!(
+            "waits on {}: ",
+            subjects
+                .iter()
+                .map(|s| s.short(home))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// The selected PR's dependencies, for removing and adding them.
+fn render_deps_editor(frame: &mut Frame, app: &App) {
+    let Some(editor) = &app.deps_editor else {
+        return;
+    };
+    let rows = app.deps_rows();
+    let graph = app.graph();
+    let home = &editor.pr.repo;
+    let title_of = |r: &PrRef| {
+        graph
+            .info(r)
+            .map_or_else(String::new, |i| clip(&i.title, 44))
+    };
+    let selected = editor.selected.min(rows.len().saturating_sub(1));
+    let mut lines = Vec::new();
+    let mut section = "";
+    for (i, row) in rows.iter().enumerate() {
+        let (heading, symbol, r, note) = match row {
+            DepsRow::DependsOn(dep) => (
+                "Waits on",
+                match dep.state {
+                    DepState::Open => "⇡".yellow(),
+                    DepState::Unknown => "·".dark_gray(),
+                    DepState::Merged => "✓".green(),
+                    DepState::Closed => "✗".red(),
+                },
+                &dep.pr,
+                format!("{} · {}", dep.state.label(), dep.source.label()),
+            ),
+            DepsRow::Blocks { pr, source } => {
+                ("Waited on by", "⇣".cyan(), pr, source.label().to_owned())
+            }
+            DepsRow::Hidden { from, to } => {
+                let (other, note) = if *from == editor.pr {
+                    (to, "it waits on (stack, hidden)")
+                } else {
+                    (from, "waits on it (stack, hidden)")
+                };
+                (
+                    "Hidden: x shows again",
+                    "-".dark_gray(),
+                    other,
+                    note.to_owned(),
+                )
+            }
+        };
+        if heading != section {
+            section = heading;
+            lines.push(Line::from(format!(" {heading}").bold()));
+        }
+        let line = Line::from(vec![
+            Span::raw("  "),
+            symbol,
+            format!(" {:<12}", r.short(home)).bold(),
+            Span::raw(format!("{:<46}", title_of(r))),
+            Span::styled(note, Style::new().dark_gray()),
+            Span::raw(" "),
+        ]);
+        let line = if matches!(row, DepsRow::Hidden { .. }) {
+            line.dark_gray()
+        } else {
+            line
+        };
+        lines.push(if i == selected {
+            line.style(Style::new().bg(Color::Indexed(237)))
+        } else {
+            line
+        });
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(
+        " a waits on another · b another waits on it · x remove/hide · o open · Esc".dark_gray(),
+    ));
+    let title = match app.find_pr(&editor.pr) {
+        Some(pr) => format!(" {} {} ", editor.pr.short(home), clip(&pr.title, 50)),
+        None => format!(" {} ", editor.pr),
+    };
+    let width = lines
+        .iter()
+        .map(Line::width)
+        .chain([title.width()])
+        .max()
+        .unwrap_or(0) as u16
+        + 2;
+    let area = centered(frame.area(), width, lines.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(title.bold())),
+        area,
+    );
+}
+
 /// Rows shown in the completion menu before it scrolls.
 const MENU_ROWS: usize = 8;
 
@@ -838,6 +1083,7 @@ fn render_menu(frame: &mut Frame, app: &App, prompt_area: Rect) {
     let label_width = match prompt.kind {
         PromptKind::Filter => 1,
         PromptKind::Sort => "sort: ".len(),
+        PromptKind::Link => link_label(app).width(),
     };
     let before: String = prompt.input.text().chars().take(completion.start).collect();
 
@@ -921,6 +1167,7 @@ const HELP: &[(&str, &str)] = &[
     ("z / Z", "snooze: move down / hide (again: wake up)"),
     ("M", "mute / unmute"),
     ("B", "notify from this tab (until you quit)"),
+    ("D", "dependencies: what it waits on, what waits on it"),
     ("", "Filter & sort"),
     ("/", "filter (Enter keeps, Esc undoes)"),
     ("Tab / →", "complete; Tab again cycles the menu"),
@@ -931,7 +1178,7 @@ const HELP: &[(&str, &str)] = &[
     ("", "STAT: state, CI, review, merge; ✓ green = fine"),
     (
         "state",
-        "◌ draft or wip label · ⧗ queued · ⏏ leaving the queue",
+        "◌ draft/wip · ⇡ waits on a PR · ⧗ queued · ⏏ ejecting",
     ),
     (
         "CI",
@@ -959,6 +1206,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("flags", "draft conflict bot mentioned new snoozed muted"),
     ("snoozed", "snoozed:hidden snoozed:demoted"),
+    (
+        "deps blocks",
+        "deps:open,closed,merged,stack,none,#12 blocks:>0",
+    ),
     ("words", "title/branch/repo/author; #123"),
     ("", ""),
     ("?  q", "this help · quit"),
@@ -1321,5 +1572,64 @@ mod tests {
         draw(&mut app, 120, 20);
         // 20 lines - two header lines - detail - status - table header row
         assert_eq!(app.page_rows, 20 - 2 - DETAIL_HEIGHT as usize - 1 - 1);
+    }
+
+    /// A three-PR stack (#20 on #10, #30 on #20) sorted together, and #40
+    /// waiting by hand on #10 but sorted apart from it.
+    fn stacked() -> App {
+        let mut base = pr_titled(10, "Rework config loader");
+        base.head_ref = "config".into();
+        base.turn = Turn::Reviewers;
+        base.review_decision = Some(ReviewDecision::ReviewRequired);
+        let mut middle = pr_titled(20, "Fix token refresh race");
+        middle.head_ref = "token".into();
+        middle.base_ref = "config".into();
+        middle.turn = Turn::Merge;
+        let mut top = pr_titled(30, "Use the new tokens");
+        top.base_ref = "token".into();
+        let other = pr_titled(5, "Use new config API");
+        let mut settings = settings("for-me", false);
+        settings.state.link(
+            &"acme/api#5".parse().unwrap(),
+            &"acme/api#10".parse().unwrap(),
+            now(),
+        );
+        App::new(settings, now()).with_cache(0, vec![other, base, middle, top], "me".into(), now())
+    }
+
+    #[test]
+    fn stacks_draw_as_trees_and_the_detail_says_what_it_waits_on() {
+        let mut app = stacked();
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        insta::assert_snapshot!("stacked", draw(&mut app, 150, 16));
+    }
+
+    #[test]
+    fn renders_the_dependency_editor_and_link_prompt() {
+        let mut app = stacked();
+        for c in ['j', 'D'] {
+            app.update(Msg::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+        insta::assert_snapshot!("deps_editor", draw(&mut app, 120, 20));
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        let screen = draw(&mut app, 120, 20);
+        let prompt = screen.lines().last().unwrap();
+        assert!(
+            prompt.contains("#10 waits on:   j/k pick a row, Enter"),
+            "{prompt}"
+        );
     }
 }

@@ -20,13 +20,14 @@ query SearchPrs($query: String!, $first: Int!, $after: String) {
         changedFiles
         baseRefName
         headRefName
+        isCrossRepository
         reviewDecision
         mergeable
         mergeStateStatus
         isMergeQueueEnabled
         mergeQueueEntry { position state enqueuedAt estimatedTimeToMerge }
         author { login __typename }
-        repository { nameWithOwner }
+        repository { nameWithOwner defaultBranchRef { name } }
         labels(first: 20) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
@@ -102,6 +103,37 @@ fragment Reviewer on RequestedReviewer {
   ... on Team { slug organization { login } }
 }
 "#;
+
+/// The PRs dependencies point at: `r0` for the first lookup, and so on.
+/// A lookup by number (`$o0`, `$n0`, `$p0`) asks for one PR; a lookup by
+/// branch (`$o0`, `$n0`, `$h0`), for the open PRs with that head branch
+/// (forks' too, which may share a common name like `develop`).
+pub fn related(by_number: &[bool]) -> String {
+    let mut variables = Vec::new();
+    let mut fields = String::new();
+    for (i, by_number) in by_number.iter().enumerate() {
+        variables.push(format!("$o{i}: String!, $n{i}: String!"));
+        let inner = if *by_number {
+            variables.push(format!("$p{i}: Int!"));
+            format!("pullRequest(number: $p{i}) {{ ...Related }}")
+        } else {
+            variables.push(format!("$h{i}: String!"));
+            format!(
+                "pullRequests(headRefName: $h{i}, states: [OPEN], first: 20) {{ nodes {{ ...Related }} }}"
+            )
+        };
+        fields.push_str(&format!(
+            "  r{i}: repository(owner: $o{i}, name: $n{i}) {{ {inner} }}\n"
+        ));
+    }
+    format!(
+        "query Related({}) {{\n{fields}}}\n{RELATED}",
+        variables.join(", ")
+    )
+}
+
+const RELATED: &str = "fragment Related on PullRequest { number title url state \
+    headRefName baseRefName isCrossRepository repository { nameWithOwner } }";
 
 /// The viewer's organizations, for listing their teams during setup.
 pub const VIEWER_ORGS: &str = r#"

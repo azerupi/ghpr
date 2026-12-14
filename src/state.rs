@@ -1,4 +1,5 @@
-//! What you've seen, snoozed, and muted. Stored locally, never sent to GitHub.
+//! What you've seen, snoozed, and muted, and which PRs wait on which.
+//! Stored locally, never sent to GitHub.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use color_eyre::eyre::{Result, WrapErr, eyre};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::model::Pr;
+use crate::model::{Link, Pr, PrRef};
 
 /// Entries for PRs that haven't shown up in any view for this long are dropped.
 const FORGET_AFTER: SignedDuration = SignedDuration::from_hours(30 * 24);
@@ -20,6 +21,9 @@ pub struct LocalState {
     /// Keyed by PR node id.
     #[serde(default)]
     prs: BTreeMap<String, PrState>,
+    /// Dependencies added with `D`, and stacked ones hidden with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<Link>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +49,8 @@ pub enum Snooze {
     UntilActivity {
         after: Timestamp,
     },
+    /// Until nothing it depends on is open any more.
+    UntilDeps,
 }
 
 /// What a snooze does while it lasts.
@@ -81,6 +87,7 @@ impl LocalState {
         LocalState {
             created_at: now,
             prs: BTreeMap::new(),
+            links: Vec::new(),
         }
     }
 
@@ -91,6 +98,7 @@ impl LocalState {
         let snoozed = entry.and_then(|e| e.snooze).filter(|snooze| match snooze {
             Snooze::Until(until) => now < *until,
             Snooze::UntilActivity { after } => activity <= *after,
+            Snooze::UntilDeps => pr.waits(),
         });
         Flags {
             new: activity > seen,
@@ -134,14 +142,76 @@ impl LocalState {
         self.entry(id).muted = muted;
     }
 
+    pub fn links(&self) -> &[Link] {
+        &self.links
+    }
+
+    /// Make `from` wait on `to`, showing the stacked dependency again if it
+    /// was hidden.
+    pub fn link(&mut self, from: &PrRef, to: &PrRef, now: Timestamp) {
+        self.links.retain(|l| !(l.from == *from && l.to == *to));
+        self.links.push(Link {
+            from: from.clone(),
+            to: to.clone(),
+            hide: false,
+            added: now,
+            last_present: None,
+        });
+    }
+
+    /// Spell a PR the way GitHub does in every link that names it.
+    pub fn rename_in_links(&mut self, old: &PrRef, new: &PrRef) {
+        for link in &mut self.links {
+            for end in [&mut link.from, &mut link.to] {
+                if end == old {
+                    *end = new.clone();
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.links
+            .retain(|l| seen.insert((l.from.clone(), l.to.clone())));
+    }
+
+    /// Remove the dependency of `from` on `to` that was added by hand.
+    pub fn unlink(&mut self, from: &PrRef, to: &PrRef) {
+        self.links
+            .retain(|l| l.hide || !(l.from == *from && l.to == *to));
+    }
+
+    /// Hide, or show again, the stacked dependency of `from` on `to`.
+    pub fn hide_link(&mut self, from: &PrRef, to: &PrRef, hide: bool, now: Timestamp) {
+        self.links.retain(|l| !(l.from == *from && l.to == *to));
+        if hide {
+            self.links.push(Link {
+                from: from.clone(),
+                to: to.clone(),
+                hide: true,
+                added: now,
+                last_present: None,
+            });
+        }
+    }
+
     /// Record that these PRs are still around, and forget ones that haven't been
-    /// seen in a long time (they were most likely merged or closed).
+    /// seen in a long time (they were most likely merged or closed). Links
+    /// go once neither end has been seen for as long.
     pub fn touch(&mut self, prs: &[Pr], now: Timestamp) {
         for pr in prs {
             if let Some(entry) = self.prs.get_mut(&pr.id) {
                 entry.last_present = Some(now);
             }
         }
+        let present: std::collections::BTreeSet<PrRef> = prs.iter().map(PrRef::of).collect();
+        for link in &mut self.links {
+            if present.contains(&link.from) || present.contains(&link.to) {
+                link.last_present = Some(now);
+            }
+        }
+        self.links.retain(|link| {
+            let seen = link.last_present.unwrap_or(link.added).max(link.added);
+            now.duration_since(seen) < FORGET_AFTER
+        });
         self.prs.retain(|_, entry| {
             let recent = entry
                 .last_present
@@ -340,6 +410,49 @@ mod tests {
     }
 
     #[test]
+    fn links_are_added_hidden_and_forgotten() {
+        let mut state = LocalState::new(now());
+        let (a, b) = (pr(1), pr(2));
+        let (ra, rb) = (PrRef::of(&a), PrRef::of(&b));
+        state.link(&rb, &ra, now());
+        state.link(&rb, &ra, now());
+        assert_eq!(state.links().len(), 1, "no duplicates");
+        state.hide_link(&rb, &ra, true, now());
+        assert!(state.links()[0].hide, "hiding replaces it");
+        state.unlink(&rb, &ra);
+        assert_eq!(state.links().len(), 1, "unlink leaves hidden ones");
+        state.hide_link(&rb, &ra, false, now());
+        assert!(state.links().is_empty());
+
+        state.link(&rb, &ra, now());
+        let later = now() + SignedDuration::from_hours(20 * 24);
+        state.touch(std::slice::from_ref(&a), later);
+        let much_later = later + SignedDuration::from_hours(20 * 24);
+        state.touch(&[], much_later);
+        assert_eq!(state.links().len(), 1, "an end was seen recently");
+        state.touch(&[], much_later + SignedDuration::from_hours(11 * 24));
+        assert!(state.links().is_empty());
+    }
+
+    #[test]
+    fn snoozing_until_dependencies_merge() {
+        use crate::model::{Dep, DepSource, DepState};
+        let mut state = LocalState::new(now());
+        let mut p = pr(2);
+        state.snooze(&p.id, Snooze::UntilDeps, SnoozeMode::Demote);
+        assert!(state.flags(&p, now()).snoozed.is_none(), "waits on nothing");
+        p.depends_on = vec![Dep {
+            pr: "acme/api#1".parse().unwrap(),
+            source: DepSource::Manual,
+            state: DepState::Open,
+            title: None,
+        }];
+        assert!(state.flags(&p, now()).demoted);
+        p.depends_on[0].state = DepState::Merged;
+        assert!(state.flags(&p, now()).snoozed.is_none());
+    }
+
+    #[test]
     fn saves_and_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/state.json");
@@ -358,6 +471,11 @@ mod tests {
             SnoozeMode::Demote,
         );
         state.mark_seen("PR_2", now());
+        state.link(
+            &"acme/api#2".parse().unwrap(),
+            &"acme/web#1".parse().unwrap(),
+            now(),
+        );
         save(&path, &state).unwrap();
         assert_eq!(load(&path, now()).unwrap(), state);
         let text = std::fs::read_to_string(&path).unwrap();

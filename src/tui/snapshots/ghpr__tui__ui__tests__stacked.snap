@@ -1,0 +1,20 @@
+---
+source: src/tui/ui.rs
+expression: "draw(&mut app, 150, 16)"
+---
+" ghpr   for-me                                                                                                                     [ ] views · ? help "
+" 4 PRs · 2 your turn · 4 new · sort: number                                                                                                           "
+"  TURN      │ STAT │ REPO     │ #  │ TITLE                                                                           │ AUTHOR │  SIZE  │ WAIT │ LAST  "
+"★ me        │ ⇡✓✓✓ │ acme/api │  5 │ Use new config API  ⇡#10                                                        │ alice  │ +42 -8 │ 2d   │ author"
+"★ reviewers │ ✓✓?✓ │ acme/api │ 10 │ Rework config loader                                                            │ alice  │ +42 -8 │ 2d   │ author"
+"★ blocked   │ ⇡✓✓✓ │ acme/api │ 20 │ └ Fix token refresh race                                                        │ alice  │ +42 -8 │ 2d   │ author"
+" acme/api#20 Fix token refresh race ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+"alice wants to merge token into config · opened 8d ago · updated 1d ago · +42 -8 in 3 files                                                           "
+"Turn: blocked for 2d · Last: alice (author) pushed a commit 2d ago · ★ new since you last looked                                                      "
+"Review: approved · You haven't reviewed                                                                                                               "
+"Status: ⇡ waits on #10   ✓ CI passing   ✓ approved   ✓ mergeable                                                                                      "
+"Waits on: ⇡ #10 Rework config loader reviewers ✓✓?✓ (stack) · Blocks: #30                                                                             "
+"CI: ✓ pass · Labels: bug, auth                                                                                                                        "
+"Score: 10 = waits on #10 -20, small +15, blocks 1 PR +15                                                                                              "
+"https://github.com/acme/api/pull/20                                                                                                                   "
+"                                                                                                                                        cached 0m ago "

@@ -1,7 +1,9 @@
 //! What stands between a PR and merging, most pressing first.
 
 use super::turn::BLOCKING_LABELS;
-use super::{Check, CheckState, CiState, MergeState, Mergeable, Pr, QueueState, ReviewDecision};
+use super::{
+    Check, CheckState, CiState, DepState, MergeState, Mergeable, Pr, QueueState, ReviewDecision,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -11,6 +13,12 @@ pub enum Status {
     Draft,
     /// A `wip` / `blocked` / `do-not-merge` label, as spelled on the PR.
     Label(String),
+    /// Waits on other PRs to merge (`#12`, `acme/web#3`), or needs ones that
+    /// were closed without merging.
+    Deps {
+        open: Vec<String>,
+        closed: Vec<String>,
+    },
     Conflicts,
     /// The failing checks that count (see [`CiState::Fail`]).
     CiFailing(Vec<String>),
@@ -51,6 +59,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("queued", "in the merge queue"),
     ("draft", "a draft"),
     ("label", "a wip / blocked / do-not-merge label"),
+    ("deps", "waits on another PR, or needs a closed one"),
     ("conflicts", "merge conflicts"),
     ("ci", "a required check failed"),
     ("changes", "changes requested"),
@@ -77,17 +86,18 @@ impl Status {
             Status::Queued(_) => 1,
             Status::Draft => 2,
             Status::Label(_) => 3,
-            Status::Conflicts => 4,
-            Status::CiFailing(_) => 5,
-            Status::ChangesRequested => 6,
-            Status::CiPending => 7,
-            Status::Behind(_) => 8,
-            Status::NeedsReview => 9,
-            Status::Rules => 10,
-            Status::Approved => 11,
-            Status::Ready => 12,
-            Status::OptionalCi(_) => 13,
-            Status::Threads(_) => 14,
+            Status::Deps { .. } => 4,
+            Status::Conflicts => 5,
+            Status::CiFailing(_) => 6,
+            Status::ChangesRequested => 7,
+            Status::CiPending => 8,
+            Status::Behind(_) => 9,
+            Status::NeedsReview => 10,
+            Status::Rules => 11,
+            Status::Approved => 12,
+            Status::Ready => 13,
+            Status::OptionalCi(_) => 14,
+            Status::Threads(_) => 15,
         }
     }
 
@@ -98,6 +108,7 @@ impl Status {
             Status::Queued(position) => format!("q{position}"),
             Status::Draft => "draft".to_owned(),
             Status::Label(label) => label.to_lowercase(),
+            Status::Deps { .. } => "deps".to_owned(),
             Status::Conflicts => "conflict".to_owned(),
             Status::CiFailing(_) => "CI".to_owned(),
             Status::ChangesRequested => "changes".to_owned(),
@@ -123,6 +134,16 @@ impl Status {
             Status::Queued(position) => format!("in the merge queue, position {position}"),
             Status::Draft => "draft".to_owned(),
             Status::Label(label) => format!("labeled {label}"),
+            Status::Deps { open, closed } => {
+                let mut parts = Vec::new();
+                if !open.is_empty() {
+                    parts.push(format!("waits on {}", open.join(", ")));
+                }
+                if !closed.is_empty() {
+                    parts.push(format!("needs {}, closed unmerged", closed.join(", ")));
+                }
+                parts.join("; ")
+            }
             Status::Conflicts => "conflicts".to_owned(),
             Status::CiFailing(names) => checks("CI", names),
             Status::ChangesRequested => "changes requested".to_owned(),
@@ -157,6 +178,17 @@ pub fn statuses(pr: &Pr) -> Vec<Status> {
         .find(|l| BLOCKING_LABELS.iter().any(|b| l.eq_ignore_ascii_case(b)))
     {
         out.push(Status::Label(label.clone()));
+    }
+    let deps = |pred: fn(DepState) -> bool| -> Vec<String> {
+        pr.depends_on
+            .iter()
+            .filter(|d| pred(d.state))
+            .map(|d| d.pr.short(&pr.repo))
+            .collect()
+    };
+    let (open, closed) = (deps(DepState::waiting), deps(|s| s == DepState::Closed));
+    if !open.is_empty() || !closed.is_empty() {
+        out.push(Status::Deps { open, closed });
     }
     if pr.mergeable == Mergeable::Conflicting || pr.merge_state == MergeState::Conflict {
         out.push(Status::Conflicts);
@@ -236,13 +268,24 @@ pub fn slots(pr: &Pr) -> [Slot; 4] {
         .filter(|s| matches!(s, Status::Draft | Status::Label(_)))
         .map(Status::detail)
         .collect();
+    let deps = find(|s| matches!(s, Status::Deps { .. }));
     let state = match pr.queue {
         Some(q) if q.state == QueueState::Unmergeable => {
             slot("⏏", Tone::Bad, Status::Ejecting.detail())
         }
         Some(q) => slot("⧗", Tone::Queued, Status::Queued(q.position).detail()),
-        None if !parked.is_empty() => slot("◌", Tone::Parked, parked.join(", ")),
-        None => slot("✓", Tone::Fine, "open".to_owned()),
+        // Parked says more, but what it waits on is still worth saying.
+        None if !parked.is_empty() => {
+            let meaning = parked.into_iter().chain(deps.map(Status::detail));
+            slot("◌", Tone::Parked, meaning.collect::<Vec<_>>().join(", "))
+        }
+        None => match deps {
+            Some(Status::Deps { closed, .. }) if !closed.is_empty() => {
+                slot("⇡", Tone::Bad, deps.map(Status::detail).unwrap_or_default())
+            }
+            Some(s) => slot("⇡", Tone::Waiting, s.detail()),
+            None => slot("✓", Tone::Fine, "open".to_owned()),
+        },
     };
     let ci = match pr.ci {
         CiState::Fail => {
@@ -326,6 +369,10 @@ mod tests {
             Status::Queued(1),
             Status::Draft,
             Status::Label(String::new()),
+            Status::Deps {
+                open: Vec::new(),
+                closed: Vec::new(),
+            },
             Status::Conflicts,
             Status::CiFailing(Vec::new()),
             Status::ChangesRequested,
@@ -448,6 +495,38 @@ mod tests {
         p.mergeable = Mergeable::Unknown;
         p.merge_state = MergeState::Unknown;
         assert_eq!(symbols(&p), "✓···");
+    }
+
+    #[test]
+    fn waiting_on_another_pr() {
+        use crate::model::{Dep, DepSource};
+        let dep = |n: &str, state| Dep {
+            pr: n.parse().unwrap(),
+            source: DepSource::Stack,
+            state,
+            title: None,
+        };
+        let mut p = pr(1);
+        p.depends_on = vec![dep("acme/api#7", DepState::Open)];
+        assert_eq!(symbols(&p), "⇡✓✓✓");
+        assert_eq!(slots(&p)[0].tone, Tone::Waiting);
+        assert_eq!(slots(&p)[0].meaning, "waits on #7");
+        assert_eq!(tags(&p), ["deps", "approved"], "not ready while it waits");
+
+        p.depends_on.push(dep("acme/web#3", DepState::Closed));
+        assert_eq!(slots(&p)[0].tone, Tone::Bad);
+        assert_eq!(
+            slots(&p)[0].meaning,
+            "waits on #7; needs acme/web#3, closed unmerged"
+        );
+
+        p.depends_on = vec![dep("acme/api#7", DepState::Merged)];
+        assert_eq!(symbols(&p), "✓✓✓✓", "merged ones are out of the way");
+
+        p.depends_on = vec![dep("acme/api#7", DepState::Open)];
+        p.is_draft = true;
+        assert_eq!(symbols(&p), "◌✓✓✓");
+        assert_eq!(slots(&p)[0].meaning, "draft, waits on #7");
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub fn pr_titled(number: u64, title: &str) -> Pr {
         labels: vec!["bug".to_owned(), "auth".to_owned()],
         base_ref: "main".to_owned(),
         head_ref: "fix".to_owned(),
+        cross_repo: false,
+        off_default: false,
         created_at: "2026-09-20T12:00:00Z".parse().unwrap(),
         updated_at: "2026-09-27T09:00:00Z".parse().unwrap(),
         additions: 42,
@@ -50,6 +52,9 @@ pub fn pr_titled(number: u64, title: &str) -> Pr {
         mentions_me: false,
         others_active_at: Some("2026-09-26T12:00:00Z".parse().unwrap()),
         demoted: false,
+        depends_on: Vec::new(),
+        blocks: Vec::new(),
+        turn_without_deps: None,
     }
 }
 

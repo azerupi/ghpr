@@ -7,7 +7,7 @@ use color_eyre::eyre::{Result, WrapErr, eyre};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Pr;
+use crate::model::{Pr, Related};
 use crate::views::View;
 
 /// Bump when the cached shape changes; older files are then ignored.
@@ -25,6 +25,9 @@ pub struct Cached {
     /// Whose perspective the PRs were computed from.
     pub viewer: String,
     pub prs: Vec<Pr>,
+    /// PRs the view's PRs depend on (or that depend on them) that aren't in it.
+    #[serde(default)]
+    pub related: Vec<Related>,
 }
 
 impl Cached {
@@ -35,6 +38,7 @@ impl Cached {
             fetched_at,
             viewer,
             prs,
+            related: Vec::new(),
         }
     }
 }
@@ -95,13 +99,20 @@ pub fn fallback(path: Option<&Path>, now: Timestamp) -> Option<Cached> {
     load(path?).filter(|c| now.duration_since(c.fetched_at) < FALLBACK_FOR)
 }
 
-pub fn save(path: &Path, prs: &[Pr], viewer: &str, fetched_at: Timestamp) -> Result<()> {
+pub fn save(
+    path: &Path,
+    prs: &[Pr],
+    related: &[Related],
+    viewer: &str,
+    fetched_at: Timestamp,
+) -> Result<()> {
     #[derive(Serialize)]
     struct CachedRef<'a> {
         version: u32,
         fetched_at: Timestamp,
         viewer: &'a str,
         prs: &'a [Pr],
+        related: &'a [Related],
     }
 
     let dir = path.parent().ok_or_else(|| eyre!("invalid cache path"))?;
@@ -111,6 +122,7 @@ pub fn save(path: &Path, prs: &[Pr], viewer: &str, fetched_at: Timestamp) -> Res
         fetched_at,
         viewer,
         prs,
+        related,
     })?;
     // Write then rename, so a crash never leaves a half-written cache behind.
     let tmp = path.with_extension("json.tmp");
@@ -162,7 +174,7 @@ mod tests {
         assert!(load(&file).is_none());
 
         let at: Timestamp = "2026-09-28T12:00:00Z".parse().unwrap();
-        save(&file, &[], "me", at).unwrap();
+        save(&file, &[], &[], "me", at).unwrap();
         let cached = load(&file).unwrap();
         assert_eq!(cached.fetched_at, at);
         assert_eq!(cached.viewer, "me");

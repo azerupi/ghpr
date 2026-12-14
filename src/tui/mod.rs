@@ -6,8 +6,8 @@ pub(crate) mod input;
 mod ui;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use color_eyre::eyre::Result;
@@ -19,7 +19,7 @@ pub use app::{App, NotifySettings, Settings, TabSettings};
 use app::{Cmd, FetchedData, Msg};
 
 use crate::github::Client;
-use crate::model::Viewer;
+use crate::model::{Link, Viewer};
 use crate::progress::Reporter;
 use crate::views::View;
 use crate::{cache, clipboard, fetch, notify, state};
@@ -36,6 +36,9 @@ pub struct Source {
     pub tabs: Vec<TabSource>,
     pub viewer: Viewer,
     pub limit: u32,
+    /// The dependencies added by hand, as of the last state change, so a
+    /// refresh can look up their other ends.
+    pub links: Mutex<Vec<Link>>,
     pub state_path: Option<PathBuf>,
     /// Held by the one instance per profile that notifies.
     pub notify_lock: Option<PathBuf>,
@@ -85,6 +88,10 @@ pub async fn run(mut app: App, source: Source) -> Result<()> {
                 }
                 Msg::Progress { tab, progress } => tracing::trace!(tab, ?progress, "progress"),
                 Msg::PrState { id, result } => tracing::debug!(%id, ?result, "pr state"),
+                Msg::Related { result, .. } => match result {
+                    Ok(found) => tracing::debug!(found = found.len(), "looked up dependencies"),
+                    Err(error) => tracing::warn!(%error, "dependency lookup failed"),
+                },
                 Msg::NotifyLock(acquired) => tracing::debug!(acquired, "notify lock"),
                 Msg::Tick(_) | Msg::Flash(_) => {}
             }
@@ -116,6 +123,7 @@ fn run_cmds(
                 }
             }
             Cmd::LookupPr(id) => tracing::debug!(%id, "look up pr"),
+            Cmd::LookupRelated(lookups) => tracing::debug!(?lookups, "look up dependencies"),
             Cmd::TryNotifyLock => tracing::trace!("try notify lock"),
         }
         match cmd {
@@ -135,6 +143,7 @@ fn run_cmds(
                 });
             }
             Cmd::SaveState(local) => {
+                *source.links.lock().unwrap() = local.links().to_vec();
                 if let Some(path) = &source.state_path
                     && let Err(e) = state::save(path, &local)
                 {
@@ -186,6 +195,19 @@ fn run_cmds(
                 };
                 let _ = tx.send(Msg::NotifyLock(acquired));
             }
+            Cmd::LookupRelated(lookups) => {
+                let Some(client) = source.client.clone() else {
+                    continue;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = client
+                        .related(&lookups, &Reporter::none())
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::Related { lookups, result });
+                });
+            }
             Cmd::LookupPr(id) => {
                 let Some(client) = source.client.clone() else {
                     continue;
@@ -215,11 +237,13 @@ async fn fetch_view(
 ) -> Result<FetchedData, String> {
     let tab = &source.tabs[tab];
     let previous = cache::fallback(tab.cache_path.as_deref(), jiff::Timestamp::now());
+    let links = source.links.lock().unwrap().clone();
     let fetched = fetch::fetch(
         client,
         &tab.view,
         source.viewer.clone(),
         previous.as_ref(),
+        &links,
         source.limit,
         reporter,
     )
@@ -232,10 +256,11 @@ async fn fetch_view(
         && fetched.stale_since.is_none()
     {
         // A cache write failure only costs a slower next start; not worth an error.
-        let _ = cache::save(path, &fetched.prs, &fetched.viewer, at);
+        let _ = cache::save(path, &fetched.prs, &fetched.related, &fetched.viewer, at);
     }
     Ok(FetchedData {
         prs: fetched.prs,
+        related: fetched.related,
         viewer: fetched.viewer,
         truncated: !fetched.truncated.is_empty(),
         stale: fetched.stale_since.is_some(),

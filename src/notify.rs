@@ -18,7 +18,9 @@ use color_eyre::eyre::{Result, bail};
 use serde::Deserialize;
 
 use crate::filter::{Context, Filter};
-use crate::model::{MergeState, Mergeable, Pr, QueueEntry, QueueState, Reviewer, Turn};
+use crate::model::{
+    DepState, MergeState, Mergeable, Pr, PrRef, QueueEntry, QueueState, Reviewer, Turn,
+};
 
 /// What can notify, as named in the config's `[notify] events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -39,10 +41,12 @@ pub enum Event {
     Merged,
     /// A PR showed up in the view.
     Opened,
+    /// What one of your PRs (or one that's your turn) waited on merged.
+    Unblocked,
 }
 
 /// On unless the config says otherwise: what nearly always needs you.
-pub const DEFAULT_EVENTS: &[Event] = &[Event::MyTurn, Event::Queue];
+pub const DEFAULT_EVENTS: &[Event] = &[Event::MyTurn, Event::Queue, Event::Unblocked];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -68,6 +72,9 @@ struct Last {
     shown: bool,
     /// Still in the view, just no longer queued.
     listed: bool,
+    /// The open PRs it waited on.
+    waiting_on: Vec<PrRef>,
+    base_ref: String,
 }
 
 /// A PR that disappeared from the view and is worth asking about: was it
@@ -135,6 +142,13 @@ impl Notifier {
                     queue: pr.queue,
                     shown,
                     listed: false,
+                    waiting_on: pr
+                        .depends_on
+                        .iter()
+                        .filter(|d| d.state.waiting())
+                        .map(|d| d.pr.clone())
+                        .collect(),
+                    base_ref: pr.base_ref.clone(),
                 },
             );
             if !shown {
@@ -193,6 +207,15 @@ impl Notifier {
                     notice("Ready to merge", pr, "approved and green", false),
                 )),
                 _ => {}
+            }
+            if let Some((blocker, why)) = previous.as_ref().and_then(|p| unblocked(p, pr))
+                && (mine || matches!(pr.turn, Turn::Me | Turn::Team | Turn::Merge))
+                && !demoted
+            {
+                candidates.push((
+                    (Event::Unblocked, blocker.number as i64),
+                    notice("Unblocked", pr, &why, false),
+                ));
             }
             if mine
                 && (pr.mergeable == Mergeable::Conflicting
@@ -269,6 +292,33 @@ impl Notifier {
     }
 }
 
+/// What it waited on last time that's out of the way now, if nothing else is
+/// left: merged, or the PR was retargeted off its stack (as GitHub does once
+/// the branch below merges). Links you removed don't count.
+fn unblocked(previous: &Last, pr: &Pr) -> Option<(PrRef, String)> {
+    if previous.waiting_on.is_empty() || pr.waits() {
+        return None;
+    }
+    let short = |r: &PrRef| r.short(&pr.repo);
+    previous.waiting_on.iter().find_map(|r| {
+        let dep = pr.depends_on.iter().find(|d| d.pr == *r);
+        match dep {
+            Some(d) if d.state == DepState::Merged => {
+                Some((r.clone(), format!("{} merged", short(r))))
+            }
+            None if pr.base_ref != previous.base_ref => Some((
+                r.clone(),
+                format!(
+                    "{} is out of the way; now targets {}",
+                    short(r),
+                    pr.base_ref
+                ),
+            )),
+            _ => None,
+        }
+    })
+}
+
 fn label(pr: &Pr) -> String {
     format!("{}#{}", pr.repo, pr.number)
 }
@@ -293,6 +343,9 @@ fn reason(pr: &Pr, viewer: &str) -> String {
     if mine {
         if pr.queue.is_some_and(|q| q.state == QueueState::Unmergeable) {
             return "it's leaving the merge queue".to_owned();
+        }
+        if let Some(dep) = pr.depends_on.iter().find(|d| d.state == DepState::Closed) {
+            return format!("{} was closed without merging", dep.pr.short(&pr.repo));
         }
         if pr.mergeable == Mergeable::Conflicting || pr.merge_state == MergeState::Conflict {
             return format!("conflicts with {}", pr.base_ref);

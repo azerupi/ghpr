@@ -4,7 +4,10 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use super::{Cmp, Filter, LastRole, MergeCond, MineState, Pred, SizeClass, Term, TimeCond, User};
+use super::{
+    BlocksCond, Cmp, DepCond, Filter, LastRole, MergeCond, MineState, Pred, RefPat, SizeClass,
+    Term, TimeCond, User,
+};
 use crate::glob::Glob;
 use crate::model::{CiState, MergeState, ReviewDecision, Turn};
 use crate::state::SnoozeMode;
@@ -75,6 +78,16 @@ pub const KEYS: &[KeyInfo] = &[
     ),
     key("files", "files changed", ValueKind::Number),
     key("threads", "unresolved review threads", ValueKind::Number),
+    key(
+        "deps",
+        "what it waits on: open, closed, merged, ... or #123",
+        ValueKind::Enum,
+    ),
+    key(
+        "blocks",
+        "how many open PRs wait on it (>0), or #123",
+        ValueKind::Number,
+    ),
     key("base", "target branch", ValueKind::Base),
     key("head", "source branch", ValueKind::Head),
 ];
@@ -114,6 +127,7 @@ pub fn enum_values(key: &str) -> Option<Vec<(&'static str, &'static str)>> {
         "review" => names(REVIEW),
         "mine" => names(MINE),
         "snoozed" => names(SNOOZED),
+        "deps" => names(DEPS),
         "status" => crate::model::STATUS_NAMES.to_vec(),
         _ => return None,
     })
@@ -240,6 +254,22 @@ fn key_value(key: &str, value: &str, tz: &TimeZone) -> Result<Pred, String> {
                 .map(|v| cmp(key, v, number))
                 .collect::<Result<_, _>>()?,
         ),
+        "deps" => Pred::Deps(
+            values()
+                .map(|v| match ref_pat(v) {
+                    Some(pat) => Ok(DepCond::Ref(pat)),
+                    None => one_of(key, std::iter::once(v), DEPS).map(|mut c| c.remove(0)),
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        "blocks" => Pred::Blocks(
+            values()
+                .map(|v| match ref_pat(v) {
+                    Some(pat) => Ok(BlocksCond::Ref(pat)),
+                    None => cmp(key, v, number).map(BlocksCond::Count),
+                })
+                .collect::<Result<_, _>>()?,
+        ),
         _ => {
             return Err(format!(
                 "unknown filter {key:?} (keys: {}; flags: {})",
@@ -323,6 +353,30 @@ const MERGE: &[(&str, MergeCond, &str)] = &[
     ),
     ("queued", MergeCond::Queued, "in the merge queue"),
 ];
+const DEPS: &[(&str, DepCond, &str)] = &[
+    ("open", DepCond::Open, "waits on an open PR"),
+    (
+        "closed",
+        DepCond::Closed,
+        "needs a PR closed without merging",
+    ),
+    ("merged", DepCond::Merged, "waited on a PR that has merged"),
+    ("stack", DepCond::Stack, "based on another PR's branch"),
+    ("manual", DepCond::Manual, "a dependency you added"),
+    ("none", DepCond::None, "nothing open or closed in the way"),
+];
+
+/// `#123` or `owner/repo#123`.
+fn ref_pat(value: &str) -> Option<RefPat> {
+    let (repo, number) = value.split_once('#')?;
+    let number = number.parse().ok()?;
+    let repo = match repo {
+        "" => None,
+        repo => Some(repo.parse().ok()?),
+    };
+    Some(RefPat { repo, number })
+}
+
 const SNOOZED: &[(&str, SnoozeMode, &str)] = &[
     ("hidden", SnoozeMode::Hide, "snoozed out of the list (Z)"),
     (
@@ -339,7 +393,7 @@ const MINE: &[(&str, MineState, &str)] = &[
     ("commented", MineState::Commented, "you commented"),
 ];
 
-fn one_of<'a, T: Copy>(
+fn one_of<'a, T: Clone>(
     key: &str,
     values: impl Iterator<Item = &'a str>,
     options: &[(&str, T, &str)],
@@ -349,7 +403,7 @@ fn one_of<'a, T: Copy>(
             options
                 .iter()
                 .find(|(name, _, _)| name.eq_ignore_ascii_case(v))
-                .map(|(_, value, _)| *value)
+                .map(|(_, value, _)| value.clone())
                 .ok_or_else(|| {
                     let names: Vec<&str> = options.iter().map(|(n, _, _)| *n).collect();
                     format!("{key}: unknown value {v:?} (expected {})", names.join(", "))

@@ -102,6 +102,8 @@ pub struct RawPr {
     pub changed_files: u32,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    #[serde(default)]
+    pub is_cross_repository: bool,
     pub review_decision: Option<String>,
     pub mergeable: String,
     /// Missing from older fixtures and caches; treated as unknown.
@@ -149,6 +151,43 @@ impl RawActor {
 #[serde(rename_all = "camelCase")]
 pub struct RawRepository {
     pub name_with_owner: String,
+    /// Missing from older fixtures; `null` for an empty repo.
+    #[serde(default)]
+    pub default_branch_ref: Option<RawRef>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawRef {
+    pub name: String,
+}
+
+/// `r0`, `r1`, ...: one repository per lookup, `null` when it can't be seen.
+pub type RelatedData = std::collections::BTreeMap<String, Option<RawRelatedRepo>>;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawRelatedRepo {
+    /// For a lookup by number; `null` when there's no such PR.
+    #[serde(default)]
+    pub pull_request: Option<RawRelated>,
+    /// For a lookup by branch.
+    #[serde(default)]
+    pub pull_requests: Option<Nodes<RawRelated>>,
+}
+
+/// A PR another one may depend on.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawRelated {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// `OPEN`, `MERGED`, or `CLOSED`.
+    pub state: String,
+    pub head_ref_name: String,
+    pub base_ref_name: String,
+    pub is_cross_repository: bool,
+    pub repository: RawRepository,
 }
 
 #[derive(Debug, Deserialize)]

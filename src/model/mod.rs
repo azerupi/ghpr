@@ -1,3 +1,4 @@
+mod deps;
 mod derive;
 mod pr;
 mod repo;
@@ -5,6 +6,9 @@ mod score;
 mod status;
 mod turn;
 
+pub use deps::{
+    Dep, DepSource, DepState, Graph, Link, Lookup, PrRef, Related, apply as apply_deps, lookups,
+};
 pub use derive::{TeamMode, Viewer, build_pr};
 pub use pr::{
     Activity, ActivityKind, Check, CheckState, CiState, MergeState, Mergeable, MyReview, Pr,
