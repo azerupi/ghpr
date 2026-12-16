@@ -63,7 +63,7 @@ The turn comes from the PR's latest activity by a person (bots are ignored):
 | `queued` | In the merge queue; nothing to do but wait. |
 | `author` | A reviewer acted last, required CI fails, there are conflicts, or it's approved but behind its base; waiting on the author. |
 | `reviewers` | The author acted last; waiting on someone other than you. |
-| `blocked` | A draft, or a `wip` / `blocked` / `do-not-merge` label: nobody is expected to act. |
+| `blocked` | A draft, or a `wip` / `blocked` / `do-not-merge` label: nobody is expected to act. Also a PR waiting on an open PR that is otherwise ready to merge, or only needs its CI or conflicts fixed (see [Dependencies](#dependencies)). |
 
 Whether it's mergeable comes from GitHub's merge state, which knows about
 branch protection: approved PRs that still need a second approval or a
@@ -123,8 +123,10 @@ you say so where it can't tell.
 A dependency stops a PR from merging, not from being reviewed (reviewing the
 second PR of a stack is fine):
 
-- While what it waits on is open, `merge` becomes `blocked`. Review turns stay
-  as they are, with a small score penalty (`waits on #12`).
+- While what it waits on is open, `merge` becomes `blocked`, and so does an
+  author's turn that's only about failing CI or conflicts: the rebase onto it,
+  once it merges, is when to fix them. Review turns, and feedback still to
+  answer, stay as they are, with a small score penalty (`waits on #12`).
 - What other PRs wait on gets points for each of them, so stacks rise from
   the bottom up.
 - Once it merges, the PR gets its turn back, and an `unblocked` notification

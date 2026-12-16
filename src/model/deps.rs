@@ -14,7 +14,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{Pr, RepoName, Turn};
+use super::{CiState, Mergeable, Pr, RepoName, Role, Turn};
 use crate::github::types::RawRelated;
 
 /// A pull request by repo and number: `acme/api#12`.
@@ -471,7 +471,10 @@ impl Graph {
 /// Fill in each PR's dependencies and what it blocks, and hold back the turn
 /// of those waiting on another PR: `merge` becomes `blocked` while one is
 /// open, and the author's (yours, on your own PRs) when one was closed
-/// without merging. Safe to run again whenever the links or data change.
+/// without merging. A turn that's only the author's because of failing CI or
+/// conflicts is `blocked` too while one is open: the rebase onto it, once it
+/// merges, is when to fix them. Safe to run again whenever the links or data
+/// change.
 pub fn apply(prs: &mut [Pr], graph: &Graph, viewer: &str) {
     for pr in prs {
         if let Some(turn) = pr.turn_without_deps.take() {
@@ -480,16 +483,19 @@ pub fn apply(prs: &mut [Pr], graph: &Graph, viewer: &str) {
         let r = PrRef::of(pr);
         pr.depends_on = graph.depends_on(&r);
         pr.blocks = graph.blocks(&r);
-        if pr.turn != Turn::Merge {
-            continue;
-        }
         let mine = pr
             .author
             .as_deref()
             .is_some_and(|a| a.eq_ignore_ascii_case(viewer));
-        let held = if pr.depends_on.iter().any(|d| d.state == DepState::Closed) {
-            Some(if mine { Turn::Me } else { Turn::Author })
-        } else if pr.waits() {
+        let held = if pr.turn == Turn::Merge {
+            if pr.depends_on.iter().any(|d| d.state == DepState::Closed) {
+                Some(if mine { Turn::Me } else { Turn::Author })
+            } else if pr.waits() {
+                Some(Turn::Blocked)
+            } else {
+                None
+            }
+        } else if pr.waits() && only_broken(pr, mine) {
             Some(Turn::Blocked)
         } else {
             None
@@ -499,6 +505,24 @@ pub fn apply(prs: &mut [Pr], graph: &Graph, viewer: &str) {
             pr.turn = turn;
         }
     }
+}
+
+/// Whether the PR is its author's turn only because CI fails or it conflicts:
+/// nobody's feedback is waiting for an answer, and it isn't leaving a merge queue.
+fn only_broken(pr: &Pr, mine: bool) -> bool {
+    let authors_turn = if mine {
+        pr.turn == Turn::Me
+    } else {
+        pr.turn == Turn::Author
+    };
+    let broken = pr.ci == CiState::Fail || pr.mergeable == Mergeable::Conflicting;
+    // The author acted last; a reviewer's word (yours, on someone else's PR) is
+    // still to be answered.
+    let authors_word = pr
+        .last_activity
+        .as_ref()
+        .is_none_or(|a| a.role == if mine { Role::Me } else { Role::Author });
+    authors_turn && broken && authors_word && pr.queue.is_none()
 }
 
 /// Mark the PRs in `priority` as such, and every open PR one of them waits
@@ -533,6 +557,7 @@ pub fn mark_priority(prs: &mut [Pr], graph: &Graph, priority: &[PrRef]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Activity, ActivityKind};
     use crate::test_support::{now, pr};
 
     fn r(s: &str) -> PrRef {
@@ -740,6 +765,43 @@ mod tests {
         apply(&mut prs, &graph, "me");
         assert_eq!(prs[0].turn, Turn::Merge);
         assert!(prs[0].depends_on.is_empty());
+    }
+
+    #[test]
+    fn red_ci_or_conflicts_wait_for_the_rebase_onto_an_open_dependency() {
+        let (a, mut b) = stacked(1, 2);
+        b.ci = CiState::Fail;
+        b.turn = Turn::Author;
+        b.last_activity = Some(Activity {
+            who: "alice".into(),
+            role: Role::Author,
+            kind: ActivityKind::Commit,
+            at: now(),
+        });
+        let mut mine = b.clone();
+        mine.author = Some("me".into());
+        mine.turn = Turn::Me;
+        mine.last_activity.as_mut().unwrap().role = Role::Me;
+        let mut feedback = mine.clone();
+        feedback.last_activity.as_mut().unwrap().role = Role::Reviewer;
+        let mut conflict = b.clone();
+        conflict.ci = CiState::Pass;
+        conflict.mergeable = Mergeable::Conflicting;
+        let graph = Graph::new([&a, &b], [], &[]);
+        let mut prs = [b, mine, feedback, conflict];
+        apply(&mut prs, &graph, "me");
+        let turns: Vec<Turn> = prs.iter().map(|p| p.turn).collect();
+        assert_eq!(
+            turns,
+            [Turn::Blocked, Turn::Blocked, Turn::Me, Turn::Blocked],
+            "a reviewer's feedback is still to answer"
+        );
+
+        // Once the parent merges, fixing them is the author's turn again.
+        let graph = Graph::new([&prs[0]], [], &[]);
+        apply(&mut prs, &graph, "me");
+        let turns: Vec<Turn> = prs.iter().map(|p| p.turn).collect();
+        assert_eq!(turns, [Turn::Author, Turn::Me, Turn::Me, Turn::Author]);
     }
 
     #[test]
