@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::{CiState, Mergeable, Pr, Turn};
+use super::{CiState, Mergeable, Pr, Role, Turn};
 
 /// Points added or subtracted per property. Set in the config's `[score]` table.
 #[derive(Debug, Clone, Deserialize)]
@@ -15,6 +15,8 @@ pub struct ScoreWeights {
     pub turn_team: i32,
     pub turn_merge: i32,
     pub mentioned: i32,
+    /// Waiting on the author, and you acted last.
+    pub author_after_me: i32,
     pub waiting_per_day: i32,
     pub cap_waiting_days: i32,
     pub tiny_pr_bonus: i32,
@@ -48,6 +50,7 @@ impl Default for ScoreWeights {
             turn_team: 60,
             turn_merge: 40,
             mentioned: 30,
+            author_after_me: -40,
             waiting_per_day: 5,
             cap_waiting_days: 10,
             tiny_pr_bonus: 30,
@@ -108,6 +111,15 @@ pub fn breakdown(pr: &Pr, weights: &ScoreWeights, now: Timestamp) -> Vec<(String
     }
     if pr.demoted {
         add("snoozed".into(), -urgency);
+    }
+    // Waiting on the author to answer you: nothing to do until they do. When
+    // another reviewer spoke last, your own review may still be expected.
+    let you_last = pr
+        .last_activity
+        .as_ref()
+        .is_some_and(|a| a.role == Role::Me);
+    if pr.turn == Turn::Author && you_last {
+        add("you acted last".into(), weights.author_after_me);
     }
     // Small PRs are quick to review, and tiny ones barely need a look.
     let lines = pr.review_lines();
@@ -307,6 +319,29 @@ mod tests {
             "removed code barely counts"
         );
         assert!(size(100, 0).is_empty());
+    }
+
+    #[test]
+    fn waiting_on_the_author_after_you_is_not_for_you() {
+        use crate::model::{Activity, ActivityKind, ReviewState};
+        let weights = ScoreWeights::default();
+        let mut p = pr(1);
+        p.turn = Turn::Author;
+        p.additions = 200;
+        let mut acted = |role| {
+            p.last_activity = Some(Activity {
+                who: "someone".into(),
+                role,
+                kind: ActivityKind::Review(ReviewState::ChangesRequested),
+                at: now(),
+            });
+            breakdown(&p, &weights, now())
+        };
+        assert_eq!(acted(Role::Me), [("you acted last".into(), -40)]);
+        assert!(
+            acted(Role::Reviewer).is_empty(),
+            "another reviewer: yours may still be expected"
+        );
     }
 
     #[test]

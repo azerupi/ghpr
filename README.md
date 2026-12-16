@@ -62,7 +62,7 @@ The turn comes from the PR's latest activity by a person (bots are ignored):
 | `merge` | Approved, green, and mergeable: nothing branch protection requires is missing. |
 | `queued` | In the merge queue; nothing to do but wait. |
 | `reviewers` | The author acted last; waiting on someone other than you. |
-| `author` | A reviewer acted last, required CI fails, there are conflicts, or it's approved but behind its base; waiting on the author. |
+| `author` | A reviewer acted last, required CI fails, there are conflicts, or it's approved but behind its base; waiting on the author. Ranked lower still when you acted last: your review is done until they answer. |
 | `blocked` | A draft, or a `wip` / `blocked` / `do-not-merge` label: nobody is expected to act. Also a PR waiting on an open PR that is otherwise ready to merge, or only needs its CI or conflicts fixed (see [Dependencies](#dependencies)). |
 
 Whether it's mergeable comes from GitHub's merge state, which knows about
@@ -342,6 +342,7 @@ turn_me = 100
 turn_team = 60
 turn_merge = 40
 mentioned = 30
+author_after_me = -40        # waiting on the author, and you acted last
 waiting_per_day = 5
 cap_waiting_days = 10
 tiny_pr_bonus = 30           # under tiny_pr_lines review lines (see Sizes)
