@@ -351,8 +351,9 @@ pub enum Turn {
     Merge,
     /// In the merge queue: nothing to do but wait.
     Queued,
-    Author,
+    /// Waiting on reviewers, who may include you: before `Author`.
     Reviewers,
+    Author,
     /// A draft, or a blocking label: nobody is expected to act.
     Blocked,
 }

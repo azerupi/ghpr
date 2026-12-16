@@ -234,6 +234,19 @@ mod tests {
     }
 
     #[test]
+    fn waiting_on_reviewers_comes_before_waiting_on_the_author() {
+        let mut reviewers = pr(1);
+        reviewers.turn = Turn::Reviewers;
+        let mut author = pr(2);
+        author.turn = Turn::Author;
+        assert_eq!(
+            sorted("turn", vec![author.clone(), reviewers.clone()]),
+            [1, 2]
+        );
+        assert_eq!(sorted("score", vec![author, reviewers]), [1, 2], "a tie");
+    }
+
+    #[test]
     fn multiple_keys() {
         assert_eq!(sorted("turn,size", sample()), [2, 3, 1]);
         assert_eq!(sorted("turn,-size", sample()), [3, 2, 1]);

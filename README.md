@@ -61,8 +61,8 @@ The turn comes from the PR's latest activity by a person (bots are ignored):
 | `team` | Requested from one of your configured teams, not you directly. |
 | `merge` | Approved, green, and mergeable: nothing branch protection requires is missing. |
 | `queued` | In the merge queue; nothing to do but wait. |
-| `author` | A reviewer acted last, required CI fails, there are conflicts, or it's approved but behind its base; waiting on the author. |
 | `reviewers` | The author acted last; waiting on someone other than you. |
+| `author` | A reviewer acted last, required CI fails, there are conflicts, or it's approved but behind its base; waiting on the author. |
 | `blocked` | A draft, or a `wip` / `blocked` / `do-not-merge` label: nobody is expected to act. Also a PR waiting on an open PR that is otherwise ready to merge, or only needs its CI or conflicts fixed (see [Dependencies](#dependencies)). |
 
 Whether it's mergeable comes from GitHub's merge state, which knows about
