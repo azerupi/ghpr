@@ -236,6 +236,10 @@ pub fn derive(facts: &Facts, events: &[Event], viewer: &Viewer) -> Derived {
     let queued = facts.queue.filter(|q| q.state != QueueState::Unmergeable);
     let ejecting = facts.queue.filter(|q| q.state == QueueState::Unmergeable);
     let last_at = last_activity.as_ref().map_or(facts.created_at, |a| a.at);
+    // An approval leaves nothing to answer: on a mergeable PR it means merge.
+    let approved_last = activity
+        .last()
+        .is_some_and(|c| c.event.kind == ActivityKind::Review(ReviewState::Approved));
 
     let (turn, since) = if facts.is_draft || blocking_label {
         (Turn::Blocked, Some(last_at))
@@ -244,7 +248,7 @@ pub fn derive(facts: &Facts, events: &[Event], viewer: &Viewer) -> Derived {
             (Turn::Queued, Some(entry.enqueued_at))
         } else if let Some(entry) = ejecting {
             (Turn::Me, Some(entry.enqueued_at))
-        } else if last_side == Some(Side::Reviewer) {
+        } else if last_side == Some(Side::Reviewer) && !(approved_last && mergeable) {
             (Turn::Me, run_start(Side::Reviewer))
         } else if broken || behind {
             (Turn::Me, Some(last_at))
@@ -745,6 +749,22 @@ mod tests {
             .commit(t(3, 10));
         pr.review_decision = Some(ReviewDecision::Approved);
         assert_eq!(pr.derive().turn, Turn::Merge);
+    }
+
+    #[test]
+    fn an_approval_as_the_last_word_is_ready_to_merge() {
+        let mut pr = Pr::by(ME)
+            .commit(t(2, 9))
+            .review("bob", ReviewState::Approved, t(3, 9));
+        pr.review_decision = Some(ReviewDecision::Approved);
+        assert_eq!(pr.derive().turn, Turn::Merge);
+        pr.ci = CiState::Fail;
+        assert_eq!(pr.derive().turn, Turn::Me, "red CI is still yours to fix");
+        let mut pr = Pr::by(ME)
+            .commit(t(2, 9))
+            .review("bob", ReviewState::Commented, t(3, 9));
+        pr.review_decision = Some(ReviewDecision::Approved);
+        assert_eq!(pr.derive().turn, Turn::Me, "a comment wants an answer");
     }
 
     // --- Merge state and the merge queue ---

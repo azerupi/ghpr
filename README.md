@@ -57,7 +57,7 @@ The turn comes from the PR's latest activity by a person (bots are ignored):
 
 | Turn | Meaning |
 |---|---|
-| `me` | You're requested and haven't reviewed; or you reviewed and the author responded; or someone @mentioned you since you last acted. On your own PRs: a reviewer responded, CI fails, there are conflicts, it's approved but behind its base, or it's about to be removed from the merge queue. |
+| `me` | You're requested and haven't reviewed; or you reviewed and the author responded; or someone @mentioned you since you last acted. On your own PRs: a reviewer responded (other than approving one that can merge), CI fails, there are conflicts, it's approved but behind its base, or it's about to be removed from the merge queue. |
 | `team` | Requested from one of your configured teams, not you directly. |
 | `merge` | Approved, green, and mergeable: nothing branch protection requires is missing. |
 | `queued` | In the merge queue; nothing to do but wait. |
