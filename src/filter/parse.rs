@@ -73,7 +73,7 @@ pub const KEYS: &[KeyInfo] = &[
     key("age", "time since it was opened, or dates", ValueKind::Time),
     key(
         "size",
-        "lines changed (<100) or xs/s/m/l/xl",
+        "review lines: added + 1/4 of deleted (<100), or xs/s/m/l/xl",
         ValueKind::Size,
     ),
     key("files", "files changed", ValueKind::Number),

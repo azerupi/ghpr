@@ -345,7 +345,7 @@ impl Pred {
             Pred::Age(conds) => conds.iter().any(|c| c.matches(pr.created_at, ctx.now)),
             Pred::Updated(conds) => conds.iter().any(|c| c.matches(pr.updated_at, ctx.now)),
             Pred::Waiting(conds) => conds.iter().any(|c| c.matches(pr.waiting_since, ctx.now)),
-            Pred::Size(cmps) => cmps.iter().any(|c| c.matches(pr.additions + pr.deletions)),
+            Pred::Size(cmps) => cmps.iter().any(|c| c.matches(pr.review_lines())),
             Pred::Files(cmps) => cmps.iter().any(|c| c.matches(pr.changed_files)),
             Pred::Threads(cmps) => cmps.iter().any(|c| c.matches(pr.unresolved_threads)),
             Pred::Deps(conds) => conds.iter().any(|cond| {
@@ -720,14 +720,20 @@ mod tests {
 
     #[test]
     fn numbers_and_sizes() {
-        let mut p = pr(1); // +42 -8 = 50 lines, 3 files
+        let mut p = pr(1); // +42 -8 = 44 review lines, 3 files
         assert!(matches("size:<100", &p));
-        assert!(matches("size:50", &p));
+        assert!(matches("size:44", &p));
         assert!(matches("size:40..60", &p));
-        assert!(!matches("size:>50", &p));
-        assert!(matches("size:>=50", &p));
+        assert!(!matches("size:>44", &p));
+        assert!(matches("size:>=44", &p));
         assert!(matches("size:s", &p));
         assert!(!matches("size:xs,m", &p));
+        // Deletions count a quarter: removing 300 lines is a small review.
+        let mut removal = pr(2);
+        (removal.additions, removal.deletions) = (5, 300);
+        assert!(matches("size:s", &removal));
+        (removal.additions, removal.deletions) = (5, 16);
+        assert!(matches("size:xs", &removal), "5 + 16/4 = 9");
         assert!(matches("files:3 threads:0", &p));
         p.unresolved_threads = 2;
         assert!(matches("threads:>0", &p));

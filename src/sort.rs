@@ -153,7 +153,7 @@ fn compare(key: SortKey, a: &Pr, b: &Pr, score_a: i32, score_b: i32) -> Ordering
         SortKey::Waiting => a.waiting_since.cmp(&b.waiting_since),
         SortKey::Updated => b.updated_at.cmp(&a.updated_at),
         SortKey::Created => b.created_at.cmp(&a.created_at),
-        SortKey::Size => (a.additions + a.deletions).cmp(&(b.additions + b.deletions)),
+        SortKey::Size => a.review_lines().cmp(&b.review_lines()),
         SortKey::Files => a.changed_files.cmp(&b.changed_files),
         SortKey::Threads => b.unresolved_threads.cmp(&a.unresolved_threads),
         SortKey::Repo => a

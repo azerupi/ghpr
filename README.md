@@ -182,7 +182,10 @@ turn:me -draft waiting:>2d repo:acme/* label:"needs review" ci:fail,pending
 - Flags: `draft`, `conflict`, `bot`, `mentioned`, `new`, `snoozed`, `muted`,
   `priority` (marked, or waited on by one).
 - Times: `>2d`, `<3h`, `1d..1w`, or dates like `2026-09-01..2026-09-20`.
-- Sizes: `<100`, `100..400`, or `xs`, `s`, `m`, `l`, `xl`.
+- Sizes: `<100`, `100..400`, or `xs` (under 10), `s` (10–99), `m` (100–399),
+  `l` (400–999), `xl`. They count review lines: added lines plus a quarter of
+  the deleted ones, so a changed line counts about once and removed code
+  barely. The size sort uses them too; the SIZE column shows the raw `+a -d`.
 - Plain words search titles, branches, repos, and authors, fuzzily within a word
   (`lgn` finds "login"). Digits find any PR number containing them (`74` finds
   #746); `#746` finds exactly that one. `#752 OR #753` finds either.
@@ -199,8 +202,8 @@ that column. Each key sorts in its natural direction (`score`: highest first,
 `waiting`: longest first, `size`: smallest first, ...) and `-` reverses it.
 
 The default `score` adds up weights like "your turn +100", "waiting +5 per day"
-(capped), "small PR +15", "failing CI −40", "draft −80". The detail pane shows
-the breakdown; all weights are configurable.
+(capped), "tiny PR +30" or "small PR +15", "failing CI −40", "draft −80". The
+detail pane shows the breakdown; all weights are configurable.
 
 ## Keeping track
 
@@ -341,7 +344,9 @@ turn_merge = 40
 mentioned = 30
 waiting_per_day = 5
 cap_waiting_days = 10
-small_pr_bonus = 15
+tiny_pr_bonus = 30           # under tiny_pr_lines review lines (see Sizes)
+tiny_pr_lines = 10
+small_pr_bonus = 15          # under small_pr_lines, but not tiny
 small_pr_lines = 100
 ci_failing = -40
 draft = -80

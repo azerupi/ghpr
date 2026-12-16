@@ -146,6 +146,15 @@ pub enum CheckState {
 }
 
 impl Pr {
+    /// How much there is to review: added lines, plus a quarter of the deleted
+    /// ones (rounded down). Deleted code needs a glance, not a read, and a
+    /// changed line (one of each) counts a little over once rather than twice.
+    /// Which deletions pair with which additions isn't known from the totals,
+    /// so none are assumed to.
+    pub fn review_lines(&self) -> u32 {
+        self.additions + self.deletions / 4
+    }
+
     /// It waits on a PR that's still open (or not known to have merged).
     pub fn waits(&self) -> bool {
         self.depends_on.iter().any(|d| d.state.waiting())

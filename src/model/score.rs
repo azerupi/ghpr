@@ -17,8 +17,12 @@ pub struct ScoreWeights {
     pub mentioned: i32,
     pub waiting_per_day: i32,
     pub cap_waiting_days: i32,
+    pub tiny_pr_bonus: i32,
+    /// PRs with fewer review lines ([`Pr::review_lines`]) than this get
+    /// `tiny_pr_bonus`.
+    pub tiny_pr_lines: u32,
     pub small_pr_bonus: i32,
-    /// PRs with fewer changed lines than this get `small_pr_bonus`.
+    /// PRs with fewer review lines than this, but not tiny, get `small_pr_bonus`.
     pub small_pr_lines: u32,
     pub ci_failing: i32,
     pub draft: i32,
@@ -46,6 +50,8 @@ impl Default for ScoreWeights {
             mentioned: 30,
             waiting_per_day: 5,
             cap_waiting_days: 10,
+            tiny_pr_bonus: 30,
+            tiny_pr_lines: 10,
             small_pr_bonus: 15,
             small_pr_lines: 100,
             ci_failing: -40,
@@ -103,7 +109,11 @@ pub fn breakdown(pr: &Pr, weights: &ScoreWeights, now: Timestamp) -> Vec<(String
     if pr.demoted {
         add("snoozed".into(), -urgency);
     }
-    if pr.additions + pr.deletions < weights.small_pr_lines {
+    // Small PRs are quick to review, and tiny ones barely need a look.
+    let lines = pr.review_lines();
+    if lines < weights.tiny_pr_lines {
+        add("tiny".into(), weights.tiny_pr_bonus);
+    } else if lines < weights.small_pr_lines {
         add("small".into(), weights.small_pr_bonus);
     }
     if pr.ci == CiState::Fail {
@@ -276,6 +286,27 @@ mod tests {
         p.depends_on[0].state = DepState::Merged;
         let parts = breakdown(&p, &ScoreWeights::default(), now());
         assert_eq!(parts, [("blocks 2 PRs".into(), 30)]);
+    }
+
+    #[test]
+    fn tiny_prs_get_more_than_small_ones() {
+        let weights = ScoreWeights::default();
+        let size = |additions, deletions| {
+            let mut p = pr(1);
+            p.turn = Turn::Reviewers;
+            (p.additions, p.deletions) = (additions, deletions);
+            breakdown(&p, &weights, now())
+        };
+        assert_eq!(size(9, 0), [("tiny".into(), 30)]);
+        assert_eq!(size(9, 3), [("tiny".into(), 30)], "9 + 3/4 rounds down");
+        assert_eq!(size(10, 0), [("small".into(), 15)]);
+        assert_eq!(size(60, 60), [("small".into(), 15)], "75, not 120");
+        assert_eq!(
+            size(20, 300),
+            [("small".into(), 15)],
+            "removed code barely counts"
+        );
+        assert!(size(100, 0).is_empty());
     }
 
     #[test]
