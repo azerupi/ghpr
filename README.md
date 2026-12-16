@@ -167,7 +167,10 @@ values (with how many PRs each would match); Enter keeps the filter, Esc undoes 
 turn:me -draft waiting:>2d repo:acme/* label:"needs review" ci:fail,pending
 ```
 
-- Terms are ANDed, `-` negates, `a,b` means either.
+- Terms are ANDed, `OR` (or `|`) means either side, and parentheses group:
+  `turn:me (repo:acme/api OR label:urgent)`. AND binds tighter, so `a b OR c`
+  is `(a b) OR c`. `-` negates a term or a group (`-(bot OR draft)`), and
+  `key:a,b` means either value. Quote a word to search for a literal `OR` or `(`.
 - Keys: `turn`, `repo`, `org`, `author`, `reviewer`, `team`, `label`, `ci`,
   `merge` (`clean`, `unstable`, `behind`, `blocked`, `conflict`, `unknown`, `queued`),
   `review`, `mine` (`unreviewed`, `stale`, `approved`, `changes`, `commented`),
@@ -177,7 +180,9 @@ turn:me -draft waiting:>2d repo:acme/* label:"needs review" ci:fail,pending
 - Flags: `draft`, `conflict`, `bot`, `mentioned`, `new`, `snoozed`, `muted`.
 - Times: `>2d`, `<3h`, `1d..1w`, or dates like `2026-09-01..2026-09-20`.
 - Sizes: `<100`, `100..400`, or `xs`, `s`, `m`, `l`, `xl`.
-- Plain words search titles, branches, repos, and authors; `#123` finds a number.
+- Plain words search titles, branches, repos, and authors, fuzzily within a word
+  (`lgn` finds "login"). Digits find any PR number containing them (`74` finds
+  #746); `#746` finds exactly that one. `#752 OR #753` finds either.
 - `@me` is you.
 
 One-key toggles: `m` my turn, `n` new, `d` hide drafts, `b` hide bots, `c` hide

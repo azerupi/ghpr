@@ -181,8 +181,21 @@ pub fn filter(
                 count: Some(counter.count(body_start, flag)),
                 space_after: true,
             }))
+            .chain((!negated && !body.is_empty()).then(|| Candidate {
+                replacement: "OR".to_owned(),
+                description: "either side matches".to_owned(),
+                count: None,
+                space_after: true,
+            }))
             .collect();
         rank(&mut candidates, &body, false);
+        // `OR` in capitals is the operator, not the start of `org:`.
+        if body == "OR"
+            && let Some(i) = candidates.iter().position(|c| c.replacement == "OR")
+        {
+            let or = candidates.remove(i);
+            candidates.insert(0, or);
+        }
         return Some(Completion {
             start: body_start,
             end: cursor,
@@ -281,9 +294,10 @@ pub fn sort(text: &str, cursor: usize) -> Option<Completion> {
 }
 
 /// The word ending at `cursor` and where it starts. Only completes at the end
-/// of a word; spaces inside quotes don't end it.
+/// of a word; spaces inside quotes don't end it, and `(`, `)` and `|` do.
 fn word_at(chars: &[char], cursor: usize) -> Option<(usize, String)> {
-    if cursor > chars.len() || (cursor < chars.len() && !chars[cursor].is_whitespace()) {
+    let ends_word = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | '|');
+    if cursor > chars.len() || (cursor < chars.len() && !ends_word(chars[cursor])) {
         return None;
     }
     let mut start = 0;
@@ -291,7 +305,7 @@ fn word_at(chars: &[char], cursor: usize) -> Option<(usize, String)> {
     for (i, c) in chars[..cursor].iter().enumerate() {
         match c {
             '"' => in_quotes = !in_quotes,
-            c if c.is_whitespace() && !in_quotes => start = i + 1,
+            c if ends_word(*c) && !in_quotes => start = i + 1,
             _ => {}
         }
     }
@@ -426,7 +440,9 @@ impl Counter<'_> {
     fn count(&self, start: usize, replacement: &str) -> usize {
         let before: String = self.chars[..start].iter().collect();
         let after: String = self.chars[self.cursor..].iter().collect();
-        let text = format!("{before}{replacement}{after}");
+        let mut text = format!("{before}{replacement}{after}");
+        // Count as if the groups still being typed were closed.
+        text.push_str(&")".repeat(unclosed_groups(&text)));
         match Filter::parse(&text) {
             Ok(filter) => self
                 .prs
@@ -436,6 +452,21 @@ impl Counter<'_> {
             Err(_) => 0,
         }
     }
+}
+
+/// How many `(` outside quotes have no `)` yet.
+fn unclosed_groups(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    for c in text.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
 }
 
 #[cfg(test)]
@@ -557,6 +588,35 @@ mod tests {
         assert_eq!(bug.count, Some(1));
         let review = &c.candidates.last().unwrap();
         assert_eq!(review.count, Some(0), "empty matches go last");
+    }
+
+    #[test]
+    fn inside_groups_and_after_or() {
+        let c = complete("(rep");
+        assert_eq!(names(&c)[0], "repo:");
+        assert_eq!(c.start, 1);
+        let c = complete("draft -(lab");
+        assert_eq!(names(&c)[0], "label:");
+        let c = complete("draft|lab");
+        assert_eq!(names(&c)[0], "label:");
+        // Counts close the open group: label:bug alone matches a and b.
+        let c = complete("(label:");
+        let bug = c
+            .candidates
+            .iter()
+            .find(|c| c.replacement == "bug")
+            .unwrap();
+        assert_eq!(bug.count, Some(2));
+    }
+
+    #[test]
+    fn or_is_an_operator_not_org() {
+        let c = complete("draft OR");
+        assert_eq!(names(&c)[0], "OR");
+        assert!(!c.is_incomplete(), "OR is applied as typed");
+        assert_eq!(c.ghost(), None);
+        let c = complete("draft or");
+        assert_eq!(names(&c)[0], "org:", "lowercase is still a prefix of org:");
     }
 
     #[test]

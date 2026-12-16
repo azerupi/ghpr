@@ -1,6 +1,9 @@
 //! Client-side filtering of pull requests.
 //!
-//! Terms are ANDed; `-` negates a term, and `a,b` means either value.
+//! Terms side by side are ANDed, `OR` (or `|`) means either side, and
+//! parentheses group: `turn:me (repo:acme/api OR label:urgent)`. AND binds
+//! tighter, so `a b OR c` is `(a b) OR c`. `-` negates a term or a group, and
+//! `key:a,b` means either value.
 
 pub mod complete;
 mod parse;
@@ -17,7 +20,43 @@ use crate::state::{Flags, LocalState, SnoozeMode};
 
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
-    terms: Vec<Term>,
+    expr: Expr,
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Term(Term),
+    /// `-( ... )`.
+    Not(Box<Expr>),
+    /// Empty matches everything.
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+}
+
+impl Default for Expr {
+    fn default() -> Self {
+        Expr::And(Vec::new())
+    }
+}
+
+impl Expr {
+    fn matches(&self, pr: &Pr, ctx: &Context) -> bool {
+        match self {
+            Expr::Term(term) => term.pred.matches(pr, ctx) != term.negated,
+            Expr::Not(inner) => !inner.matches(pr, ctx),
+            Expr::And(exprs) => exprs.iter().all(|e| e.matches(pr, ctx)),
+            Expr::Or(exprs) => exprs.iter().any(|e| e.matches(pr, ctx)),
+        }
+    }
+
+    /// Whether any term, however deeply nested, satisfies `p`.
+    fn mentions(&self, p: fn(&Pred) -> bool) -> bool {
+        match self {
+            Expr::Term(term) => p(&term.pred),
+            Expr::Not(inner) => inner.mentions(p),
+            Expr::And(exprs) | Expr::Or(exprs) => exprs.iter().any(|e| e.mentions(p)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +99,7 @@ enum Pred {
     /// Any snooze if empty.
     Snoozed(Vec<SnoozeMode>),
     Muted,
-    /// Bare words: matched against title, branch, repo, and author; `#123` matches the number.
+    /// Bare words: matched against title, branch, repo, and author; `123` or `#123` matches the number.
     Text(String),
 }
 
@@ -219,15 +258,13 @@ impl Filter {
     }
 
     pub fn matches(&self, pr: &Pr, ctx: &Context) -> bool {
-        self.terms
-            .iter()
-            .all(|term| term.pred.matches(pr, ctx) != term.negated)
+        self.expr.matches(pr, ctx)
     }
 
     /// Whether the PR is shown: it matches, and it isn't snoozed or muted unless
     /// the filter asks about those (`snoozed`, `-muted`, ...).
     pub fn shows(&self, pr: &Pr, ctx: &Context) -> bool {
-        let mentions = |p: fn(&Pred) -> bool| self.terms.iter().any(|t| p(&t.pred));
+        let mentions = |p| self.expr.mentions(p);
         let flags = ctx.flags(pr);
         self.matches(pr, ctx)
             && (flags.snoozed.is_none()
@@ -343,21 +380,51 @@ impl Pred {
                 flags.snoozed.is_some() && (modes.is_empty() || modes.contains(&mode))
             }
             Pred::Muted => ctx.flags(pr).muted,
-            Pred::Text(word) => {
-                if let Some(n) = word.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) {
-                    return pr.number == n;
-                }
-                [
-                    pr.title.to_lowercase(),
-                    pr.head_ref.to_lowercase(),
-                    pr.repo.to_string().to_lowercase(),
-                    pr.author.as_deref().unwrap_or("").to_lowercase(),
-                ]
-                .iter()
-                .any(|field| field.contains(word.as_str()))
-            }
+            Pred::Text(word) => text_matches(pr, word),
         }
     }
+}
+
+/// Whether one bare word matches: `#123` the number only; `12` any number
+/// containing those digits, or the text; other words the text, fuzzily.
+fn text_matches(pr: &Pr, word: &str) -> bool {
+    if let Some(n) = word.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) {
+        return pr.number == n;
+    }
+    if !word.is_empty()
+        && word.chars().all(|c| c.is_ascii_digit())
+        && pr.number.to_string().contains(word)
+    {
+        return true;
+    }
+    [
+        pr.title.to_lowercase(),
+        pr.head_ref.to_lowercase(),
+        pr.repo.to_string().to_lowercase(),
+        pr.author.as_deref().unwrap_or("").to_lowercase(),
+    ]
+    .iter()
+    .any(|field| field.contains(word) || fuzzy_in_word(field, word))
+}
+
+/// Whether `word`'s letters appear in order within one word of `field`,
+/// starting at its first letter: `lgn` finds "login", `rfctr` "refactor".
+/// Anchoring at the start keeps short searches from matching everything.
+fn fuzzy_in_word(field: &str, word: &str) -> bool {
+    let mut letters = word.chars();
+    let Some(first) = letters.next() else {
+        return false;
+    };
+    if !word.chars().all(char::is_alphanumeric) {
+        return false;
+    }
+    field
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|w| w.strip_prefix(first))
+        .any(|rest| {
+            let mut rest = rest.chars();
+            letters.clone().all(|l| rest.any(|r| r == l))
+        })
 }
 
 /// Whether a value is part of the filter text, as `key:value` or `-key:value`.
@@ -368,8 +435,13 @@ pub enum Mark {
     Excluded,
 }
 
-/// How `key:value` appears in the filter text.
+/// How `key:value` appears among the filter text's top-level terms. A term
+/// inside parentheses or beside `OR` doesn't decide what's shown on its own,
+/// so it isn't marked.
 pub fn mark(text: &str, key: &str, value: &str) -> Mark {
+    if is_disjunction(text) {
+        return Mark::None;
+    }
     let tokens = raw_tokens(text);
     let has = |negated| {
         tokens.iter().any(|t| {
@@ -390,7 +462,7 @@ pub fn mark(text: &str, key: &str, value: &str) -> Mark {
 /// including two repos means either of them. Including a value removes it from
 /// the excluded ones, and the other way round.
 pub fn toggle_value(text: &str, key: &str, value: &str, negated: bool) -> String {
-    let mut tokens = raw_tokens(text);
+    let mut tokens = raw_tokens(&grouped(text));
     let quoted = if value.contains(' ') {
         format!("\"{value}\"")
     } else {
@@ -467,16 +539,37 @@ fn same_value(raw: &str, value: &str) -> bool {
     raw.trim_matches('"').eq_ignore_ascii_case(value)
 }
 
-/// Whitespace-separated words, keeping quoted sections (and their quotes) together.
+/// Whether the filter's top level is `a OR b`, so a term added beside it
+/// would bind to `b` alone.
+fn is_disjunction(text: &str) -> bool {
+    parse::parse(text, &TimeZone::UTC).is_ok_and(|f| matches!(f.expr, Expr::Or(_)))
+}
+
+/// The filter text, in parentheses if a term added after it would otherwise
+/// join its last alternative: `a OR b` becomes `(a OR b)`.
+fn grouped(text: &str) -> String {
+    if is_disjunction(text) {
+        format!("({})", text.trim())
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Whitespace-separated words, keeping quoted sections (and their quotes) and
+/// parenthesized groups together.
 fn raw_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut depth = 0usize;
     for c in text.chars() {
-        if c == '"' {
-            in_quotes = !in_quotes;
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        if c.is_whitespace() && !in_quotes {
+        if c.is_whitespace() && !in_quotes && depth == 0 {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
@@ -490,14 +583,14 @@ fn raw_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
-/// Add `term` to the filter text, or remove it if it's already there.
+/// Add `term` to the filter text, or remove it if it's already a top-level term.
 /// Used by the one-key toggles.
 pub fn toggle_term(text: &str, term: &str) -> String {
-    let mut words: Vec<&str> = text.split_whitespace().collect();
-    if let Some(i) = words.iter().position(|w| *w == term) {
+    let mut words = raw_tokens(&grouped(text));
+    if let Some(i) = words.iter().position(|w| w == term) {
         words.remove(i);
     } else {
-        words.push(term);
+        words.push(term.to_owned());
     }
     words.join(" ")
 }
@@ -673,6 +766,120 @@ mod tests {
         assert!(!matches("unrelated", &p));
         assert!(matches("-unrelated", &p));
         assert!(matches("\"number 1234\"", &p), "quoted phrase");
+    }
+
+    #[test]
+    fn fuzzy_text() {
+        let mut p = pr(1);
+        p.title = "Refactor login handling".into();
+        p.head_ref = "feature/retry-backoff".into();
+        assert!(matches("lgn", &p));
+        assert!(matches("rfctr", &p));
+        assert!(matches("rtry", &p), "branch words");
+        assert!(matches("LGN hndl", &p));
+        assert!(!matches("gn", &p), "starts at a word's first letter");
+        assert!(!matches("lgnx", &p));
+        assert!(!matches("lh", &p), "within one word, not across words");
+        assert!(!matches("\"lgn hndl\"", &p), "phrases match exactly");
+    }
+
+    #[test]
+    fn bare_number_matches_number() {
+        let mut p = pr(752);
+        p.title = "Fix login".into();
+        assert!(matches("752", &p));
+        assert!(matches("75", &p), "part of the number");
+        assert!(matches("52", &p));
+        assert!(!matches("753", &p));
+        assert!(!matches("#75", &p), "# is exact");
+        p.title = "Bump to 1.753".into();
+        assert!(matches("753", &p), "still searches text");
+    }
+
+    #[test]
+    fn or_and_groups() {
+        let mut p = pr(752);
+        p.title = "Fix login".into();
+        p.is_draft = true;
+        assert!(matches("752 OR 753", &p));
+        assert!(matches("#753 | #752", &p));
+        assert!(matches("753|752", &p), "| needs no spaces");
+        assert!(!matches("751 OR 753", &p));
+        assert!(matches("(752 OR 753) draft", &p));
+        assert!(!matches("(752 OR 753) -draft", &p));
+        assert!(matches("draft 753 OR login", &p), "AND binds tighter");
+        assert!(!matches("draft (753 OR signup)", &p));
+        assert!(
+            matches("draft ((753 OR signup) OR (fix login))", &p),
+            "nesting"
+        );
+        assert!(!matches("-(752 OR 753)", &p));
+        assert!(matches("-(751 OR 753)", &p));
+        assert!(matches("-(fix signup)", &p), "negates the whole group");
+    }
+
+    #[test]
+    fn or_and_parens_in_quotes_or_lowercase_are_text() {
+        let mut p = pr(1);
+        p.title = "Read (or write) files".into();
+        assert!(matches("\"(or write)\"", &p));
+        assert!(matches("\"OR\" read", &p), "a quoted OR is a word");
+        assert!(matches("or", &p), "lowercase or is a word");
+        assert!(!matches("\"(and write)\"", &p));
+    }
+
+    #[test]
+    fn group_errors() {
+        assert!(error("(752 OR 753").contains("unclosed ("));
+        assert!(error("752)").contains("unexpected )"));
+        assert!(error("()").contains("empty ()"));
+        assert!(error("752 OR").contains("OR needs a term"));
+        assert!(error("OR 752").contains("OR needs a term"));
+        assert!(error("(752 OR )").contains("OR needs a term"));
+        assert!(error("752 | | 753").contains("OR needs a term"));
+        assert!(error("(repo:)").contains("needs a value"));
+    }
+
+    #[test]
+    fn nested_snoozed_and_muted_still_reveal() {
+        let p = pr(1);
+        let mut local = LocalState::new("2026-09-01T00:00:00Z".parse().unwrap());
+        local.set_muted(&p.id, true);
+        let ctx = Context {
+            viewer: "me",
+            now: now(),
+            local: Some(&local),
+        };
+        assert!(!parse("repo:acme/*").shows(&p, &ctx));
+        assert!(parse("(muted OR draft) repo:acme/*").shows(&p, &ctx));
+    }
+
+    #[test]
+    fn toggles_keep_or_whole() {
+        assert_eq!(toggle_term("752 OR 753", "-draft"), "(752 OR 753) -draft");
+        assert_eq!(toggle_term("(752 OR 753) -draft", "-draft"), "(752 OR 753)");
+        assert_eq!(
+            toggle_term("(a -draft)", "-draft"),
+            "(a -draft) -draft",
+            "only top-level terms"
+        );
+        assert_eq!(
+            toggle_value("repo:a/b OR draft", "ci", "fail", false),
+            "(repo:a/b OR draft) ci:fail"
+        );
+        assert_eq!(mark("repo:a/b OR draft", "repo", "a/b"), Mark::None);
+        assert_eq!(
+            mark("(repo:a/b OR draft) ci:fail", "repo", "a/b"),
+            Mark::None
+        );
+        assert_eq!(
+            mark("(repo:a/b OR draft) ci:fail", "ci", "fail"),
+            Mark::Included
+        );
+        assert_eq!(
+            toggle_value("(repo:a/b OR draft) ci:fail", "repo", "c/d", false),
+            "(repo:a/b OR draft) ci:fail repo:c/d"
+        );
     }
 
     #[test]

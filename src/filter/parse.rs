@@ -5,8 +5,8 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
 use super::{
-    BlocksCond, Cmp, DepCond, Filter, LastRole, MergeCond, MineState, Pred, RefPat, SizeClass,
-    Term, TimeCond, User,
+    BlocksCond, Cmp, DepCond, Expr, Filter, LastRole, MergeCond, MineState, Pred, RefPat,
+    SizeClass, Term, TimeCond, User,
 };
 use crate::glob::Glob;
 use crate::model::{CiState, MergeState, ReviewDecision, Turn};
@@ -134,36 +134,152 @@ pub fn enum_values(key: &str) -> Option<Vec<(&'static str, &'static str)>> {
 }
 
 pub fn parse(text: &str, tz: &TimeZone) -> Result<Filter, String> {
-    let terms = tokenize(text)?
-        .into_iter()
-        .map(|token| term(&token, tz))
-        .collect::<Result<_, _>>()?;
-    Ok(Filter { terms })
+    let tokens = tokenize(text)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+        tz,
+    };
+    let expr = parser.or()?;
+    // The parser stops only at the end or at a `)` it didn't open.
+    if parser.peek().is_some() {
+        return Err("unexpected )".to_owned());
+    }
+    Ok(Filter { expr })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Word(String),
+    /// `(`, or `-(` to negate the group.
+    Open {
+        negated: bool,
+    },
+    Close,
+    /// `OR` or `|`.
+    Or,
 }
 
 /// Split on whitespace, keeping quoted sections (`label:"needs review"`) together.
-fn tokenize(text: &str) -> Result<Vec<String>, String> {
+/// Outside quotes, `(`, `)` and `|` stand on their own even next to a word, and
+/// `OR` (in capitals) is the operator; anything quoted is a plain word.
+fn tokenize(text: &str) -> Result<Vec<Tok>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut quoted = false;
     let mut in_quotes = false;
+    let flush = |current: &mut String, quoted: &mut bool, tokens: &mut Vec<Tok>| {
+        if !current.is_empty() {
+            let word = std::mem::take(current);
+            tokens.push(if word == "OR" && !*quoted {
+                Tok::Or
+            } else {
+                Tok::Word(word)
+            });
+        }
+        *quoted = false;
+    };
     for c in text.chars() {
         match c {
-            '"' => in_quotes = !in_quotes,
-            c if c.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
+            '"' => {
+                in_quotes = !in_quotes;
+                quoted = true;
             }
+            _ if in_quotes => current.push(c),
+            '(' if current == "-" && !quoted => {
+                current.clear();
+                tokens.push(Tok::Open { negated: true });
+            }
+            '(' | ')' | '|' => {
+                flush(&mut current, &mut quoted, &mut tokens);
+                tokens.push(match c {
+                    '(' => Tok::Open { negated: false },
+                    ')' => Tok::Close,
+                    _ => Tok::Or,
+                });
+            }
+            c if c.is_whitespace() => flush(&mut current, &mut quoted, &mut tokens),
             c => current.push(c),
         }
     }
     if in_quotes {
         return Err("unclosed quote".to_owned());
     }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
+    flush(&mut current, &mut quoted, &mut tokens);
     Ok(tokens)
+}
+
+/// `or := and (OR and)*`, `and := unary+`, `unary := word | -?( or )`:
+/// terms side by side bind tighter than `OR`.
+struct Parser<'a> {
+    tokens: &'a [Tok],
+    pos: usize,
+    tz: &'a TimeZone,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.tokens.get(self.pos)
+    }
+
+    fn or(&mut self) -> Result<Expr, String> {
+        let mut alternatives = vec![self.and()?];
+        while self.peek() == Some(&Tok::Or) {
+            self.pos += 1;
+            alternatives.push(self.and()?);
+        }
+        Ok(if alternatives.len() == 1 {
+            alternatives.pop().unwrap()
+        } else {
+            Expr::Or(alternatives)
+        })
+    }
+
+    fn and(&mut self) -> Result<Expr, String> {
+        let at_start = self.pos == 0;
+        let mut terms = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some(Tok::Close) => break,
+                Some(Tok::Or) => break,
+                Some(Tok::Word(word)) => {
+                    let term = term(word, self.tz)?;
+                    self.pos += 1;
+                    terms.push(Expr::Term(term));
+                }
+                Some(&Tok::Open { negated }) => {
+                    self.pos += 1;
+                    if self.peek() == Some(&Tok::Close) {
+                        return Err("empty ()".to_owned());
+                    }
+                    let inner = self.or()?;
+                    if self.peek() != Some(&Tok::Close) {
+                        return Err("unclosed (".to_owned());
+                    }
+                    self.pos += 1;
+                    terms.push(if negated {
+                        Expr::Not(Box::new(inner))
+                    } else {
+                        inner
+                    });
+                }
+            }
+        }
+        // Only a whole empty filter may be empty; `OR` needs something on both sides.
+        let empty_filter = at_start && self.peek().is_none();
+        if terms.is_empty() && !empty_filter {
+            let next_is_or = self.peek() == Some(&Tok::Or);
+            let after_or = self.pos > 0 && self.tokens[self.pos - 1] == Tok::Or;
+            if next_is_or || after_or {
+                return Err("OR needs a term on each side".to_owned());
+            }
+        }
+        Ok(if terms.len() == 1 {
+            terms.pop().unwrap()
+        } else {
+            Expr::And(terms)
+        })
+    }
 }
 
 fn term(token: &str, tz: &TimeZone) -> Result<Term, String> {

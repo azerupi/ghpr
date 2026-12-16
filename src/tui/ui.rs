@@ -1187,7 +1187,8 @@ const HELP: &[(&str, &str)] = &[
     ("review", "✎ changes requested · ? needs review"),
     ("merge", "≠ conflicts · ↓ behind base · ⊘ blocked by rules"),
     ("·", "not known, or no checks / reviews"),
-    ("", "Filter syntax: key:value, -negate, a,b = either"),
+    ("", "Filter syntax: key:value, -negate, a,b = either value"),
+    ("OR | ( )", "a b OR c = (a b) OR c; -(bot OR draft)"),
     (
         "repo org label",
         "globs: repo:acme/* (Tab completes keys and values)",
@@ -1204,13 +1205,14 @@ const HELP: &[(&str, &str)] = &[
         "size files",
         "<100 >=5 10..50; size:xs,s,m,l,xl; also threads",
     ),
-    ("flags", "draft conflict bot mentioned new snoozed muted"),
-    ("snoozed", "snoozed:hidden snoozed:demoted"),
+    ("flags", "draft conflict bot mentioned new muted"),
+    ("snoozed", "snoozed snoozed:hidden snoozed:demoted"),
     (
         "deps blocks",
         "deps:open,closed,merged,stack,none,#12 blocks:>0",
     ),
-    ("words", "title/branch/repo/author; #123"),
+    ("words", "title/branch/repo/author, fuzzy: lgn = login"),
+    ("numbers", "74 finds #746 too; #746 only that one"),
     ("", ""),
     ("?  q", "this help · quit"),
 ];
@@ -1226,10 +1228,11 @@ fn render_help(frame: &mut Frame) {
             Line::from(vec![format!("  {keys:<16}").cyan(), Span::raw(*action)])
         }
     };
-    // Keys on the left, filter syntax on the right when there's room for both.
+    // Keys on the left, the STAT legend and filter syntax on the right when
+    // there's room for both.
     let split = HELP
         .iter()
-        .position(|(keys, action)| keys.is_empty() && action.starts_with("Filter syntax"))
+        .position(|(keys, action)| keys.is_empty() && action.starts_with("STAT"))
         .unwrap_or(HELP.len());
     let (keys, syntax) = HELP.split_at(split);
     let screen = frame.area();
