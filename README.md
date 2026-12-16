@@ -127,8 +127,8 @@ second PR of a stack is fine):
   author's turn that's only about failing CI or conflicts: the rebase onto it,
   once it merges, is when to fix them. Review turns, and feedback still to
   answer, stay as they are, with a small score penalty (`waits on #12`).
-- What other PRs wait on gets points for each of them, so stacks rise from
-  the bottom up.
+- What other PRs wait on gets points for each of them, unless it waits on an
+  open PR itself, so stacks rise from the bottom up.
 - Once it merges, the PR gets its turn back, and an `unblocked` notification
   says so (for your own PRs and ones that are your turn). One closed without
   merging is flagged in red, and a PR that would otherwise be ready to merge

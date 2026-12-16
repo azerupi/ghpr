@@ -121,13 +121,15 @@ pub fn breakdown(pr: &Pr, weights: &ScoreWeights, now: Timestamp) -> Vec<(String
         .filter(|d| d.state.waiting())
         .map(|d| d.pr.short(&pr.repo))
         .collect();
-    if !waiting_on.is_empty() {
+    let waiting = !waiting_on.is_empty();
+    if waiting {
         add(
             format!("waits on {}", waiting_on.join(", ")),
             weights.depends,
         );
     }
-    if !pr.blocks.is_empty() {
+    // Merging it brings those waiting on it closer; not while it waits itself.
+    if !pr.blocks.is_empty() && !waiting {
         let n = pr.blocks.len();
         let s = if n == 1 { "" } else { "s" };
         add(format!("blocks {n} PR{s}"), n as i32 * weights.blocks);
@@ -268,16 +270,12 @@ mod tests {
             title: None,
         }];
         p.blocks = vec!["acme/api#2".parse().unwrap(), "acme/api#3".parse().unwrap()];
+        // Waiting itself, it can't bring the others closer yet.
         let parts = breakdown(&p, &ScoreWeights::default(), now());
-        assert_eq!(
-            parts,
-            [
-                ("blocks 2 PRs".into(), 30),
-                ("waits on acme/web#7".into(), -20)
-            ]
-        );
+        assert_eq!(parts, [("waits on acme/web#7".into(), -20)]);
         p.depends_on[0].state = DepState::Merged;
-        assert_eq!(score(&p, &ScoreWeights::default(), now()), 30);
+        let parts = breakdown(&p, &ScoreWeights::default(), now());
+        assert_eq!(parts, [("blocks 2 PRs".into(), 30)]);
     }
 
     #[test]
