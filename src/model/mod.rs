@@ -8,6 +8,7 @@ mod turn;
 
 pub use deps::{
     Dep, DepSource, DepState, Graph, Link, Lookup, PrRef, Related, apply as apply_deps, lookups,
+    mark_priority,
 };
 pub use derive::{TeamMode, Viewer, build_pr};
 pub use pr::{

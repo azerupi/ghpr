@@ -99,6 +99,8 @@ enum Pred {
     /// Any snooze if empty.
     Snoozed(Vec<SnoozeMode>),
     Muted,
+    /// Marked a priority, or waited on by one.
+    Priority,
     /// Bare words: matched against title, branch, repo, and author; `123` or `#123` matches the number.
     Text(String),
 }
@@ -380,6 +382,7 @@ impl Pred {
                 flags.snoozed.is_some() && (modes.is_empty() || modes.contains(&mode))
             }
             Pred::Muted => ctx.flags(pr).muted,
+            Pred::Priority => pr.priority || !pr.blocks_priority.is_empty(),
             Pred::Text(word) => text_matches(pr, word),
         }
     }
@@ -781,6 +784,18 @@ mod tests {
         assert!(!matches("lgnx", &p));
         assert!(!matches("lh", &p), "within one word, not across words");
         assert!(!matches("\"lgn hndl\"", &p), "phrases match exactly");
+    }
+
+    #[test]
+    fn priority_flag() {
+        let mut p = pr(1);
+        assert!(!matches("priority", &p));
+        p.blocks_priority = vec!["acme/api#9".parse().unwrap()];
+        assert!(matches("priority", &p), "what a priority waits on");
+        p.blocks_priority.clear();
+        p.priority = true;
+        assert!(matches("priority", &p));
+        assert!(!matches("-priority", &p));
     }
 
     #[test]

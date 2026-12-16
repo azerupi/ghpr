@@ -1,4 +1,5 @@
-//! What you've seen, snoozed, and muted, and which PRs wait on which.
+//! What you've seen, snoozed, muted, and made a priority, and which PRs wait
+//! on which.
 //! Stored locally, never sent to GitHub.
 
 use std::collections::BTreeMap;
@@ -36,6 +37,9 @@ struct PrState {
     snooze_mode: SnoozeMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     muted: bool,
+    /// Marked a priority with `p`: it, and what it waits on, score higher.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    priority: bool,
     /// The last time the PR was part of a fetched view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_present: Option<Timestamp>,
@@ -80,6 +84,8 @@ pub struct Flags {
     /// The snooze in effect keeps the PR listed, but lower.
     pub demoted: bool,
     pub muted: bool,
+    /// Marked a priority (not just waited on by one).
+    pub priority: bool,
 }
 
 impl LocalState {
@@ -106,6 +112,7 @@ impl LocalState {
                 && entry.is_some_and(|e| e.snooze_mode == SnoozeMode::Demote),
             snoozed,
             muted: entry.is_some_and(|e| e.muted),
+            priority: entry.is_some_and(|e| e.priority),
         }
     }
 
@@ -140,6 +147,15 @@ impl LocalState {
 
     pub fn set_muted(&mut self, id: &str, muted: bool) {
         self.entry(id).muted = muted;
+    }
+
+    pub fn set_priority(&mut self, id: &str, priority: bool) {
+        self.entry(id).priority = priority;
+    }
+
+    /// Whether the PR is marked a priority.
+    pub fn is_priority(&self, id: &str) -> bool {
+        self.prs.get(id).is_some_and(|e| e.priority)
     }
 
     pub fn links(&self) -> &[Link] {
@@ -407,6 +423,23 @@ mod tests {
         state.touch(std::slice::from_ref(&a), later);
         assert!(state.flags(&a, later).muted);
         assert!(!state.flags(&b, later).muted, "b was forgotten");
+    }
+
+    #[test]
+    fn priority_is_kept_and_saved_only_when_set() {
+        let mut state = LocalState::new(now());
+        let p = pr(1);
+        state.set_priority(&p.id, true);
+        assert!(state.flags(&p, now()).priority);
+        assert!(
+            serde_json::to_string(&state)
+                .unwrap()
+                .contains("\"priority\":true")
+        );
+        state.touch(std::slice::from_ref(&p), now());
+        assert!(state.is_priority(&p.id), "touch keeps it");
+        state.set_priority(&p.id, false);
+        assert!(!serde_json::to_string(&state).unwrap().contains("priority"));
     }
 
     #[test]

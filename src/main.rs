@@ -368,9 +368,17 @@ async fn list(global: &GlobalArgs, args: ListArgs) -> Result<()> {
 
 /// Work out which PRs wait on which, from the view, what was looked up, and
 /// the links added by hand.
+/// Fill in dependencies, and what priority PRs lift. Before filtering: a
+/// priority PR that's filtered out still lifts what it waits on.
 fn link_deps(prs: &mut [Pr], related: &[model::Related], local: &state::LocalState, viewer: &str) {
     let graph = model::Graph::new(prs.iter(), related, local.links());
     model::apply_deps(prs, &graph, viewer);
+    let priority: Vec<model::PrRef> = prs
+        .iter()
+        .filter(|pr| local.is_priority(&pr.id))
+        .map(model::PrRef::of)
+        .collect();
+    model::mark_priority(prs, &graph, &priority);
 }
 
 /// Fetch a view, showing progress on stderr when it's a terminal (and nothing

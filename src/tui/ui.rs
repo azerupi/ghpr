@@ -323,6 +323,11 @@ fn title_cell(pr: &Pr, depth: usize, parent: Option<&PrRef>) -> Cell<'static> {
     if depth > 0 {
         spans.push(format!("{}└ ", "  ".repeat(depth - 1)).dark_gray());
     }
+    if pr.priority {
+        spans.push("! ".red().bold());
+    } else if !pr.blocks_priority.is_empty() {
+        spans.push("↑ ".red());
+    }
     if pr.is_draft {
         spans.push("draft ".dark_gray().italic());
     }
@@ -640,6 +645,16 @@ fn render_detail(
     }
     if flags.new {
         turn_line.push(" · ★ new since you last looked".yellow());
+    }
+    if pr.priority {
+        turn_line.push(" · ! priority".red().bold());
+    } else if !pr.blocks_priority.is_empty() {
+        let names: Vec<String> = pr
+            .blocks_priority
+            .iter()
+            .map(|p| p.short(&pr.repo))
+            .collect();
+        turn_line.push(format!(" · ↑ priority {} waits on it", names.join(", ")).red());
     }
     let snoozed = if flags.demoted {
         "moved down"
@@ -1166,6 +1181,7 @@ const HELP: &[(&str, &str)] = &[
     ("Space / N", "mark seen (again: unseen) / all seen"),
     ("z / Z", "snooze: move down / hide (again: wake up)"),
     ("M", "mute / unmute"),
+    ("p", "priority: ! scores higher, ↑ so does what it waits on"),
     ("B", "notify from this tab (until you quit)"),
     ("D", "dependencies: what it waits on, what waits on it"),
     ("", "Filter & sort"),
@@ -1205,7 +1221,7 @@ const HELP: &[(&str, &str)] = &[
         "size files",
         "<100 >=5 10..50; size:xs,s,m,l,xl; also threads",
     ),
-    ("flags", "draft conflict bot mentioned new muted"),
+    ("flags", "draft conflict bot mentioned new muted priority"),
     ("snoozed", "snoozed snoozed:hidden snoozed:demoted"),
     (
         "deps blocks",

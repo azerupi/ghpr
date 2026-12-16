@@ -112,6 +112,7 @@ pub const FLAGS: &[(&str, &str)] = &[
         "snoozed PRs (hidden ones aren't shown otherwise)",
     ),
     ("muted", "muted PRs (hidden otherwise)"),
+    ("priority", "your priorities, and what they wait on"),
 ];
 
 /// Names and descriptions of a [`ValueKind::Enum`] key's values.
@@ -300,6 +301,7 @@ fn term(token: &str, tz: &TimeZone) -> Result<Term, String> {
             "new" => Pred::New,
             "snoozed" => Pred::Snoozed(Vec::new()),
             "muted" => Pred::Muted,
+            "priority" => Pred::Priority,
             _ => Pred::Text(body.to_lowercase()),
         },
     };

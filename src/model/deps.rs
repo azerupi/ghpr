@@ -501,6 +501,35 @@ pub fn apply(prs: &mut [Pr], graph: &Graph, viewer: &str) {
     }
 }
 
+/// Mark the PRs in `priority` as such, and every open PR one of them waits
+/// on, directly or through others, as blocking it: getting those merged is what
+/// the priority needs. Run after [`apply`]; the priority PRs needn't be in `prs`.
+pub fn mark_priority(prs: &mut [Pr], graph: &Graph, priority: &[PrRef]) {
+    let mut blocking: BTreeMap<PrRef, Vec<PrRef>> = BTreeMap::new();
+    // A PR in several views is named once per view.
+    let roots: BTreeSet<&PrRef> = priority.iter().collect();
+    for root in roots {
+        let mut seen = BTreeSet::from([root.clone()]);
+        let mut stack = vec![root.clone()];
+        while let Some(at) = stack.pop() {
+            for dep in graph.depends_on(&at) {
+                if dep.state.waiting() && seen.insert(dep.pr.clone()) {
+                    blocking
+                        .entry(dep.pr.clone())
+                        .or_default()
+                        .push(root.clone());
+                    stack.push(dep.pr);
+                }
+            }
+        }
+    }
+    for pr in prs {
+        let r = PrRef::of(pr);
+        pr.priority = priority.contains(&r);
+        pr.blocks_priority = blocking.remove(&r).unwrap_or_default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +656,58 @@ mod tests {
             Graph::new([&b], [&merged], &links)
                 .blocks(&PrRef::of(&b))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn priority_lifts_what_it_waits_on() {
+        // 3 waits on 2, which waits on 1 (merged) and on web#9 (open).
+        let (a, b, c) = (pr(1), pr(2), pr(3));
+        let mut merged = Related::of(&a);
+        merged.state = DepState::Merged;
+        let mut web = Related::of(&pr(9));
+        web.pr = r("acme/web#9");
+        let links = [
+            link("acme/api#3", "acme/api#2"),
+            link("acme/api#2", "acme/api#1"),
+            link("acme/api#2", "acme/web#9"),
+        ];
+        let graph = Graph::new([&b, &c], [&merged, &web], &links);
+        let mut prs = vec![a, b, c];
+        mark_priority(&mut prs, &graph, &[r("acme/api#3")]);
+        let lifted = |pr: &Pr| pr.blocks_priority.clone();
+        assert!(prs[2].priority);
+        assert!(lifted(&prs[2]).is_empty(), "nothing waits on 3");
+        assert_eq!(lifted(&prs[1]), [r("acme/api#3")], "what 3 waits on");
+        assert!(lifted(&prs[0]).is_empty(), "merged: nothing to lift");
+        assert!(!prs[1].priority && !prs[0].priority);
+
+        // The other way round lifts nothing: 1 and 2 don't wait on 3.
+        mark_priority(&mut prs, &graph, &[r("acme/api#2")]);
+        assert!(lifted(&prs[2]).is_empty());
+        assert!(prs[1].priority && !prs[2].priority);
+    }
+
+    #[test]
+    fn priority_needs_no_row_and_survives_cycles() {
+        let (a, b) = (pr(1), pr(2));
+        let links = [
+            link("acme/api#1", "acme/api#2"),
+            link("acme/api#2", "acme/api#1"),
+            link("acme/api#7", "acme/api#2"),
+        ];
+        let graph = Graph::new([&a, &b], [], &links);
+        // #7 isn't among the PRs (filtered out, or in another view); #1 is
+        // named twice, as it is when it's in two views.
+        let mut prs = vec![a, b];
+        let priority = [r("acme/api#7"), r("acme/api#1"), r("acme/api#1")];
+        mark_priority(&mut prs, &graph, &priority);
+        assert!(prs[0].priority);
+        assert_eq!(prs[0].blocks_priority, [r("acme/api#7")], "via #2");
+        assert_eq!(
+            prs[1].blocks_priority,
+            [r("acme/api#1"), r("acme/api#7")],
+            "each once"
         );
     }
 

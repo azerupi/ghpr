@@ -14,6 +14,7 @@ use crate::filter::complete::{self, Completion};
 use crate::filter::{self, Filter, toggle_term};
 use crate::model::{
     Dep, DepSource, Graph, Lookup, Pr, PrRef, Related, ScoreWeights, Turn, apply_deps,
+    mark_priority,
 };
 use crate::notify::{self, Notice, Notifier};
 use crate::progress::Progress;
@@ -656,6 +657,7 @@ impl App {
             KeyCode::Char('z') => return self.start_snooze(SnoozeMode::Demote),
             KeyCode::Char('Z') => return self.start_snooze(SnoozeMode::Hide),
             KeyCode::Char('M') => return self.toggle_mute(),
+            KeyCode::Char('p') => return self.toggle_priority(),
             KeyCode::Char('B') => self.notify_from_here(),
             KeyCode::Char('D') => self.start_deps(),
             _ => {}
@@ -840,6 +842,27 @@ impl App {
         });
         self.tab_mut().marked.clear();
         self.changed_state()
+    }
+
+    fn toggle_priority(&mut self) -> Vec<Cmd> {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let unset = targets.iter().all(|pr| self.flags(pr).priority);
+        let what = Self::describe(&targets);
+        for id in self.target_ids() {
+            self.state.set_priority(&id, !unset);
+        }
+        self.flash(if unset {
+            format!("cleared priority on {what}")
+        } else {
+            format!("marked {what} as a priority; what it waits on moves up too")
+        });
+        self.tab_mut().marked.clear();
+        // What it waits on may be in other views too.
+        self.recompute_all();
+        vec![Cmd::SaveState(self.state.clone())]
     }
 
     fn changed_state(&mut self) -> Vec<Cmd> {
@@ -1627,9 +1650,18 @@ impl App {
             now: self.now,
             local: Some(&self.state),
         };
+        // Priority PRs in any view lift what they wait on in this one.
+        let priority: Vec<PrRef> = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.all.iter())
+            .filter(|pr| self.state.is_priority(&pr.id))
+            .map(PrRef::of)
+            .collect();
         let tab = &mut self.tabs[index];
         // Before the snoozes: one can last until the dependencies merge.
         apply_deps(&mut tab.all, &graph, &self.viewer);
+        mark_priority(&mut tab.all, &graph, &priority);
         self.state.mark_demoted(&mut tab.all, self.now);
         let selected_id = tab.selected().map(|pr| pr.id.clone());
         let old_index = tab.table.selected().unwrap_or(0);
@@ -2856,6 +2888,32 @@ pub mod tests {
         two.base_ref = "one".into();
         app.update(fetched(vec![one, two, pr(3)]));
         app
+    }
+
+    #[test]
+    fn p_makes_a_priority_and_lifts_what_it_waits_on() {
+        let mut app = stack(); // 2 is stacked on 1
+        while app.tab().selected().unwrap().number != 2 {
+            app.update(char('j'));
+        }
+        assert!(saves_state(&app.update(char('p'))));
+        let two = app.find_pr(&r("acme/api#2")).unwrap();
+        assert!(two.priority);
+        let one = app.find_pr(&r("acme/api#1")).unwrap();
+        assert_eq!(one.blocks_priority, [r("acme/api#2")]);
+        assert!(!app.find_pr(&r("acme/api#3")).unwrap().priority);
+        assert_eq!(shown(&app)[..2], [1, 2], "both move to the top");
+
+        let row = app.tab().prs.iter().position(|pr| pr.number == 2).unwrap();
+        app.tab_mut().select(row);
+        app.update(char('p'));
+        assert!(!app.find_pr(&r("acme/api#2")).unwrap().priority);
+        assert!(
+            app.find_pr(&r("acme/api#1"))
+                .unwrap()
+                .blocks_priority
+                .is_empty()
+        );
     }
 
     #[test]

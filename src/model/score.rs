@@ -27,6 +27,10 @@ pub struct ScoreWeights {
     pub depends: i32,
     /// For each open PR waiting on this one.
     pub blocks: i32,
+    /// For being marked a priority (`p`).
+    pub priority: i32,
+    /// For being waited on, directly or through others, by a priority PR.
+    pub priority_blocker: i32,
     /// Per label name (case-insensitive).
     pub label: BTreeMap<String, i32>,
     /// Per `owner/repo`.
@@ -49,6 +53,8 @@ impl Default for ScoreWeights {
             conflict: -30,
             depends: -20,
             blocks: 15,
+            priority: 200,
+            priority_blocker: 200,
             label: BTreeMap::new(),
             repo: BTreeMap::new(),
         }
@@ -126,6 +132,21 @@ pub fn breakdown(pr: &Pr, weights: &ScoreWeights, now: Timestamp) -> Vec<(String
         let s = if n == 1 { "" } else { "s" };
         add(format!("blocks {n} PR{s}"), n as i32 * weights.blocks);
     }
+    // Your own judgment; a snooze doesn't take it back. Counted once, even for
+    // a priority that another priority waits on.
+    if pr.priority {
+        add("priority".into(), weights.priority);
+    } else if !pr.blocks_priority.is_empty() {
+        let names: Vec<String> = pr
+            .blocks_priority
+            .iter()
+            .map(|p| p.short(&pr.repo))
+            .collect();
+        add(
+            format!("blocks priority {}", names.join(", ")),
+            weights.priority_blocker,
+        );
+    }
     for label in &pr.labels {
         if let Some((name, points)) = weights
             .label
@@ -185,6 +206,29 @@ mod tests {
         weights.label.insert("urgent".into(), 50);
         weights.repo.insert("acme/api".into(), 20);
         assert_eq!(score(&p, &weights, now()), -80 - 40 - 30 + 50 + 20);
+    }
+
+    #[test]
+    fn priority_counts_once_and_beats_your_turn() {
+        let weights = ScoreWeights::default();
+        let mut p = pr(1);
+        p.turn = Turn::Author;
+        let base = score(&p, &weights, now());
+        p.priority = true;
+        p.blocks_priority = vec!["acme/api#9".parse().unwrap()];
+        let parts = breakdown(&p, &weights, now());
+        assert_eq!(parts[0], ("priority".into(), 200));
+        assert!(!parts.iter().any(|(l, _)| l.starts_with("blocks priority")));
+        p.priority = false;
+        let parts = breakdown(&p, &weights, now());
+        assert_eq!(parts[0], ("blocks priority #9".into(), 200));
+        assert!(score(&p, &weights, now()) > score(&pr(1), &weights, now()));
+        assert_eq!(score(&p, &weights, now()), base + 200);
+
+        // A demoting snooze takes back urgency, not your priority.
+        p.turn = Turn::Me;
+        p.demoted = true;
+        assert!(breakdown(&p, &weights, now()).contains(&("blocks priority #9".into(), 200)));
     }
 
     #[test]

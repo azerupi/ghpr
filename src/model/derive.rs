@@ -167,6 +167,8 @@ pub fn build_pr(raw: RawPr, detail: Option<RawPrDetail>, viewer: &Viewer) -> Res
         mentions_me: derived.mentions_me,
         others_active_at: derived.others_active_at,
         demoted: false,
+        priority: false,
+        blocks_priority: Vec::new(),
         depends_on: Vec::new(),
         blocks: Vec::new(),
         turn_without_deps: None,

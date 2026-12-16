@@ -64,6 +64,16 @@ pub struct Pr {
     /// [`LocalState::mark_demoted`](crate::state::LocalState::mark_demoted)).
     #[serde(skip)]
     pub demoted: bool,
+    /// Marked a priority, from the local state (see [`deps::mark_priority`](super::deps::mark_priority)).
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub priority: bool,
+    /// The priority PRs that wait on this one, directly or through others.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub blocks_priority: Vec<PrRef>,
     /// The PRs it waits on to merge first, and ones it waited on that have
     /// merged or closed since (see [`deps`](super::deps)).
     #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]

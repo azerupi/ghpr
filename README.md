@@ -177,7 +177,8 @@ turn:me -draft waiting:>2d repo:acme/* label:"needs review" ci:fail,pending
   `last`, `status` (see above), `snoozed` (`hidden`, `demoted`), `waiting`,
   `updated`, `age`, `size`, `files`, `threads`, `base`, `head`, `deps`,
   `blocks` (see [Dependencies](#dependencies)).
-- Flags: `draft`, `conflict`, `bot`, `mentioned`, `new`, `snoozed`, `muted`.
+- Flags: `draft`, `conflict`, `bot`, `mentioned`, `new`, `snoozed`, `muted`,
+  `priority` (marked, or waited on by one).
 - Times: `>2d`, `<3h`, `1d..1w`, or dates like `2026-09-01..2026-09-20`.
 - Sizes: `<100`, `100..400`, or `xs`, `s`, `m`, `l`, `xl`.
 - Plain words search titles, branches, repos, and authors, fuzzily within a word
@@ -211,10 +212,15 @@ the breakdown; all weights are configurable.
     filter (`turn:me`), or notify as your turn. Enter: until someone else acts.
   - `Z` hides it. Enter: for a day.
 - **Mute** (`M`): hide until unmuted.
+- **Priority** (`p`): your own call that a PR matters most. It gets `priority`
+  points (200) and a red `!` before its title. Every open PR it waits on,
+  directly or through others, gets the same points and a red `↑`, so the
+  stack beneath it comes up too. A snooze doesn't take the points back. `p`
+  again clears it; the `priority` filter shows both kinds.
 - Hidden snoozed and muted PRs stay hidden unless the filter mentions `snoozed`
   or `muted`.
-- `v` marks rows and `V` marks all; opening, copying, seen, snooze, and mute
-  then apply to every marked row.
+- `v` marks rows and `V` marks all; opening, copying, seen, snooze, mute, and
+  priority then apply to every marked row.
 
 This, and the dependencies you add, is stored locally in
 `$XDG_STATE_HOME/ghpr/state.json`, never on GitHub.
@@ -266,6 +272,7 @@ of yours (or one that's your turn) waited on merged. `opened`: any PR new to the
 | `f` | facets |
 | Space, `N`, `M`, `v`, `V` | seen, all seen, mute, mark, mark all |
 | `z` / `Z` | snooze: move down / hide |
+| `p` | priority (again: clear) |
 | `D` | dependencies: what it waits on, what waits on it |
 | `B` | notify from this tab (this session) |
 | `[`, `]`, Alt-1..9 | switch views |
@@ -339,6 +346,8 @@ draft = -80
 conflict = -30
 depends = -20                # waits on an open PR
 blocks = 15                  # per open PR waiting on this one
+priority = 200               # marked a priority with p
+priority_blocker = 200       # a priority waits on it, directly or not
 label.urgent = 50
 repo."acme/core" = 20
 
